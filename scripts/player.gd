@@ -1,0 +1,38 @@
+extends CharacterBody3D
+
+const SPEED := 4.0
+const MOUSE_SENS := 0.0025
+
+@onready var head: Node3D = $Head
+@onready var flashlight: SpotLight3D = $Head/Camera3D/Flashlight
+
+func _ready() -> void:
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+		rotate_y(-event.relative.x * MOUSE_SENS)
+		head.rotate_x(-event.relative.y * MOUSE_SENS)
+		head.rotation.x = clampf(head.rotation.x, deg_to_rad(-85), deg_to_rad(85))
+	elif event is InputEventKey and event.pressed and not event.echo:
+		if event.physical_keycode == KEY_F:
+			flashlight.visible = not flashlight.visible
+		elif event.physical_keycode == KEY_ESCAPE:
+			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	elif event is InputEventMouseButton and event.pressed:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _physics_process(delta: float) -> void:
+	if not is_on_floor():
+		velocity += get_gravity() * delta
+
+	var input_dir := Vector2.ZERO
+	if Input.is_physical_key_pressed(KEY_W): input_dir.y -= 1
+	if Input.is_physical_key_pressed(KEY_S): input_dir.y += 1
+	if Input.is_physical_key_pressed(KEY_A): input_dir.x -= 1
+	if Input.is_physical_key_pressed(KEY_D): input_dir.x += 1
+
+	var direction := (transform.basis * Vector3(input_dir.x, 0, input_dir.y)).normalized()
+	velocity.x = direction.x * SPEED
+	velocity.z = direction.z * SPEED
+	move_and_slide()
