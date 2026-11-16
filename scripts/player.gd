@@ -4,10 +4,16 @@ const SPEED := 4.0
 const MOUSE_SENS := 0.0025
 
 @onready var head: Node3D = $Head
+@onready var camera: Camera3D = $Head/Camera3D
 @onready var flashlight: SpotLight3D = $Head/Camera3D/Flashlight
+
+var interact_ray := RayCast3D.new()
 
 func _ready() -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	interact_ray.target_position = Vector3(0, 0, -2.5)
+	interact_ray.add_exception(self)
+	camera.add_child(interact_ray)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
@@ -17,10 +23,19 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event is InputEventKey and event.pressed and not event.echo:
 		if event.physical_keycode == KEY_F:
 			flashlight.visible = not flashlight.visible
+		elif event.physical_keycode == KEY_E:
+			_try_interact()
 		elif event.physical_keycode == KEY_ESCAPE:
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	elif event is InputEventMouseButton and event.pressed:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _try_interact() -> void:
+	interact_ray.force_raycast_update()
+	if interact_ray.is_colliding():
+		var target := interact_ray.get_collider()
+		if target != null and target.has_method("interact"):
+			target.interact(global_position)
 
 func _physics_process(delta: float) -> void:
 	if not is_on_floor():

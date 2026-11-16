@@ -21,5 +21,7 @@ transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.6, 0)
 [node name="Flashlight" type="SpotLight3D" parent="Head/Camera3D" unique_id=1831014639]
 light_energy = 3.0
 shadow_enabled = true
-spot_range = 15.0
+shadow_bias = 0.275
+shadow_normal_bias = 3.0
+spot_range = 8.0
 spot_angle = 30.0
