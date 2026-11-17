@@ -7,8 +7,10 @@ const ROLE_ORDER := ["Navigator", "Eyes", "Locksmith", "Hacker"]
 signal players_changed
 signal roles_changed
 signal joined
+signal lobby_ready
 signal connection_failed
 signal server_lost
+signal steam_error(message: String)
 signal runner_state(pos: Vector3, yaw: float, pitch: float, light: bool)
 signal door_state(id: int, open: bool, side: float)
 signal event_received(kind: String, value: float)
@@ -16,6 +18,7 @@ signal event_received(kind: String, value: float)
 var players: Dictionary = {}  # peer_id -> name
 var roles: Dictionary = {}    # peer_id -> role
 var my_name := "Player"
+var lobby_id := 0             # Steam lobby ID, 0 when not using Steam
 
 func _ready() -> void:
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
@@ -24,8 +27,11 @@ func _ready() -> void:
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
 
 func is_online() -> bool:
-	return multiplayer.multiplayer_peer is ENetMultiplayerPeer
+	var p := multiplayer.multiplayer_peer
+	return p != null and not (p is OfflineMultiplayerPeer) \
+		and p.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED
 
+# ---------- LAN (ENet, for development) ----------
 func host(player_name: String) -> Error:
 	my_name = _clean_name(player_name)
 	var peer := ENetMultiplayerPeer.new()
@@ -33,8 +39,7 @@ func host(player_name: String) -> Error:
 	if err != OK:
 		return err
 	multiplayer.multiplayer_peer = peer
-	players.clear()
-	roles.clear()
+	_reset_lists()
 	players[1] = my_name
 	players_changed.emit()
 	return OK
@@ -48,10 +53,70 @@ func join(address: String, player_name: String) -> Error:
 	multiplayer.multiplayer_peer = peer
 	return OK
 
+# ---------- Steam relay ----------
+func host_steam(player_name: String) -> void:
+	my_name = _clean_name(player_name)
+	if not SteamManager.steam_ok:
+		steam_error.emit("Steam is not running or not logged in.")
+		return
+	Steam.lobby_created.connect(_on_lobby_created, CONNECT_ONE_SHOT)
+	Steam.createLobby(Steam.LOBBY_TYPE_PUBLIC, MAX_PLAYERS)
+
+func _on_lobby_created(result: int, new_lobby_id: int) -> void:
+	if result != 1:
+		steam_error.emit("Could not create Steam lobby (code %d)." % result)
+		return
+	lobby_id = new_lobby_id
+	var peer = SteamMultiplayerPeer.new()
+	var err: int = peer.host_with_lobby(new_lobby_id)
+	if err != OK:
+		Steam.leaveLobby(new_lobby_id)
+		lobby_id = 0
+		steam_error.emit("Could not start Steam host (error %d)." % err)
+		return
+	multiplayer.multiplayer_peer = peer
+	_reset_lists()
+	players[1] = my_name
+	players_changed.emit()
+	lobby_ready.emit()
+
+func join_steam(code: String, player_name: String) -> void:
+	my_name = _clean_name(player_name)
+	if not SteamManager.steam_ok:
+		steam_error.emit("Steam is not running or not logged in.")
+		return
+	var id := code.strip_edges().to_int()
+	if id <= 0:
+		steam_error.emit("That lobby code doesn't look right.")
+		return
+	Steam.lobby_joined.connect(_on_lobby_joined, CONNECT_ONE_SHOT)
+	Steam.joinLobby(id)
+
+func _on_lobby_joined(joined_lobby: int, _permissions: int, _locked: bool, response: int) -> void:
+	if response != 1:
+		steam_error.emit("Could not join the lobby (code %d). Is the code right?" % response)
+		return
+	lobby_id = joined_lobby
+	var peer = SteamMultiplayerPeer.new()
+	var err: int = peer.connect_to_lobby(joined_lobby)
+	if err != OK:
+		Steam.leaveLobby(joined_lobby)
+		lobby_id = 0
+		steam_error.emit("Could not connect to the host (error %d)." % err)
+		return
+	multiplayer.multiplayer_peer = peer
+
+# ---------- shared ----------
 func leave() -> void:
 	if multiplayer.multiplayer_peer:
 		multiplayer.multiplayer_peer.close()
 	multiplayer.multiplayer_peer = null
+	if lobby_id != 0 and SteamManager.steam_ok:
+		Steam.leaveLobby(lobby_id)
+	lobby_id = 0
+	_reset_lists()
+
+func _reset_lists() -> void:
 	players.clear()
 	roles.clear()
 
@@ -76,7 +141,6 @@ func return_to_lobby() -> void:
 	if multiplayer.is_server():
 		_back_to_lobby.rpc()
 
-# --- sending helpers (only send when online) ---
 func send_runner_state(pos: Vector3, yaw: float, pitch: float, light: bool) -> void:
 	if is_online():
 		_runner_state.rpc(pos, yaw, pitch, light)
@@ -93,7 +157,7 @@ func _clean_name(n: String) -> String:
 	var s := n.strip_edges().substr(0, 20)
 	return s if s != "" else "Player"
 
-# --- connection events ---
+# ---------- connection events ----------
 func _on_connected_to_server() -> void:
 	_register.rpc_id(1, my_name)
 	joined.emit()
@@ -113,7 +177,7 @@ func _on_peer_disconnected(id: int) -> void:
 	_sync_players.rpc(players)
 	_sync_roles.rpc({})
 
-# --- RPCs ---
+# ---------- RPCs ----------
 @rpc("any_peer", "reliable")
 func _register(player_name: String) -> void:
 	if not multiplayer.is_server():
