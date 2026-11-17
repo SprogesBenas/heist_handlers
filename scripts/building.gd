@@ -74,6 +74,11 @@ func _ready() -> void:
 	if is_runner:
 		var mic_hud := preload("res://scripts/mic_hud.gd").new()
 		add_child(mic_hud)
+	
+	if not is_runner and ghost != null:
+		var feed := preload("res://scripts/feed_view.gd").new()
+		add_child(feed)
+		feed.setup(ghost.get_node("Head/Camera3D"))
 
 	Net.door_state.connect(_on_remote_door)
 	Net.runner_state.connect(_on_runner_state)
