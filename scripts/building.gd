@@ -70,6 +70,10 @@ func _ready() -> void:
 	wall_shape.size = wall_mesh.size
 	_build()
 	_build_hud()
+	
+	if is_runner:
+		var mic_hud := preload("res://scripts/mic_hud.gd").new()
+		add_child(mic_hud)
 
 	Net.door_state.connect(_on_remote_door)
 	Net.runner_state.connect(_on_runner_state)

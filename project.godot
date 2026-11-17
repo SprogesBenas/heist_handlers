@@ -15,10 +15,15 @@ run/main_scene="uid://cawjxk76qdmll"
 config/features=PackedStringArray("4.7", "GL Compatibility")
 config/icon="res://icon.svg"
 
+[audio]
+
+driver/enable_input=true
+
 [autoload]
 
 Net="*uid://gk0mahk0kq6t"
 SteamManager="*uid://bfjw2cysfw2ny"
+Mic="*uid://crp6g0mdlyvm2"
 
 [display]
 
