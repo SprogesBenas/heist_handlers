@@ -5,34 +5,34 @@ const TargetScript := preload("res://scripts/target.gd")
 const PlayerScene := preload("res://scenes/player.tscn")
 
 const CELL := 2.0
-const WALL_HEIGHT := 3.0
+const WALL_HEIGHT := 4.0
 
 # Legend: # wall   . floor   D door   P player start / escape   T target
 # Every row MUST have the same length.
 const MAP := [
 	"################################",
 	"#...........#...################",
-	"#...........#..................#",
-	"#...........#................P.#",
-	"#...........#..................#",
+	"#...........#.l.#..............#",
+	"#..l.....l..#...D..l...l...l.P.#",
+	"#...........#...#..............#",
 	"#...........D...################",
-	"#...........#...#..........#####",
-	"#...........#...#..........#####",
+	"#...........#.l.#..........#####",
+	"#..l.....l..#...#..l....l..#####",
 	"#...........#...#..........#####",
 	"#...........#...D..........#####",
-	"#############...#..........#####",
-	"#...............#..........#####",
-	"#...............################",
-	"#...............#..............#",
-	"#############...#..............#",
+	"#############.l.#..l....l..#####",
+	"#...........#...#..........#####",
+	"#..l..l..l..D...################",
 	"#...........#...#..............#",
+	"#############.l.#..............#",
+	"#...........#...#...l......l...#",
 	"#...........#...#..............#",
-	"#...........#...#..............#",
-	"#...........#...#..............#",
+	"#..l.....l..#...#..............#",
+	"#...........#.l.#...l......l...#",
 	"#...........D...D..............#",
 	"#...........#...#..............#",
-	"#...........#...#...........T..#",
-	"#...........#...#..............#",
+	"#..l.....l..#...#...l......lT..#",
+	"#...........#.l.#..............#",
 	"#...........#...#..............#",
 	"#############...################",
 	"################################",
@@ -52,23 +52,42 @@ var ghost_pos := Vector3.ZERO
 var ghost_yaw := 0.0
 var ghost_pitch := 0.0
 
+var guard = null
+var player_node = null
+var door_cells := {}
+var runner_pos := Vector3.ZERO
+var runner_light := true
+
 var has_target := false
 var won := false
 var elapsed := 0.0
 var objective_label := Label.new()
 var win_label := Label.new()
+const HEIST_TIME := 240.0
+var clock := 0.0
+var blueprint = null
+const ALARM_MAX := 10
+var alarm := 0
+var alarm_label := Label.new()
+const LIGHT_AMBIENT := 0.6
+const LIGHT_SUN := 0.7
+var lights_on := true
+var env: Environment
+var sun: DirectionalLight3D
+var panel_mat := StandardMaterial3D.new()
 
 func _ready() -> void:
 	my_role = Net.roles.get(multiplayer.get_unique_id(), "Runner")
 	is_runner = my_role == "Runner"
 
 	var wall_mat := StandardMaterial3D.new()
-	wall_mat.albedo_color = Color(0.55, 0.55, 0.6)
+	wall_mat.albedo_color = Color(0.738, 0.738, 0.738, 1.0)
 	floor_mat.albedo_color = Color(0.25, 0.25, 0.28)
 	wall_mesh.size = Vector3(CELL, WALL_HEIGHT, CELL)
 	wall_mesh.material = wall_mat
 	wall_shape.size = wall_mesh.size
 	_build()
+	_setup_lighting()
 	_build_hud()
 	
 	if is_runner:
@@ -79,22 +98,50 @@ func _ready() -> void:
 		var feed := preload("res://scripts/feed_view.gd").new()
 		add_child(feed)
 		feed.setup(ghost.get_node("Head/Camera3D"))
-
+	
+	if my_role == "Navigator":
+		var bp_layer := CanvasLayer.new()
+		add_child(bp_layer)
+		blueprint = preload("res://scripts/blueprint.gd").new()
+		bp_layer.add_child(blueprint)
+		blueprint.set_anchors_and_offsets_preset(Control.PRESET_LEFT_WIDE)
+		blueprint.offset_top = 80
+		blueprint.offset_right = 560
+		blueprint.setup(MAP, randi() % 4, randi() % 2 == 0, _find_cell("T"))
+	
+	_spawn_guard()
+	Net.guard_state.connect(_on_guard_state)
+	if is_runner:
+		Mic.loud_started.connect(_on_loud)
 	Net.door_state.connect(_on_remote_door)
 	Net.runner_state.connect(_on_runner_state)
 	Net.event_received.connect(_on_event)
 
 func _process(delta: float) -> void:
-	if not won and is_runner:
-		elapsed += delta
+	if not won:
+		if is_runner and player_node != null:
+			runner_pos = player_node.global_position
+			runner_light = player_node.flashlight.visible
+		clock += delta
+		if is_runner:
+			elapsed += delta
+		if blueprint != null:
+			blueprint.time_left = maxf(HEIST_TIME - clock, 0.0)
+		if clock >= HEIST_TIME and Net.is_online() and multiplayer.is_server():
+			_show_lose("Time ran out!")
+			Net.send_event("timeout", 0.0)
+			
 	if ghost != null:
 		var t := clampf(delta * 25.0, 0.0, 1.0)
 		ghost.position = ghost.position.lerp(ghost_pos, t)
 		ghost.rotation.y = lerp_angle(ghost.rotation.y, ghost_yaw, t)
 		var head: Node3D = ghost.get_node("Head")
 		head.rotation.x = lerpf(head.rotation.x, ghost_pitch, t)
-
+		
 func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_L:
+		set_lights(not lights_on)
+		Net.send_event("lights", 1.0 if lights_on else 0.0)
 	if won and event is InputEventKey and event.pressed and not event.echo:
 		if event.physical_keycode == KEY_R:
 			if Net.is_online():
@@ -113,6 +160,7 @@ func _build() -> void:
 			push_error("Map row %d has length %d, expected %d" % [r, row.length(), cols])
 			return
 	_make_floor(cols, rows)
+	_make_ceiling(cols, rows)
 	for r in rows:
 		var row: String = MAP[r]
 		for c in cols:
@@ -124,6 +172,7 @@ func _build() -> void:
 					_spawn_player(pos)
 					_make_escape(pos)
 				"T": _make_target(pos)
+				"l": _make_light_panel(pos)
 
 func _is_wall(c: int, r: int) -> bool:
 	if r < 0 or r >= MAP.size():
@@ -167,6 +216,7 @@ func _make_door(c: int, r: int, pos: Vector3) -> void:
 	door.door_height = WALL_HEIGHT
 	door.door_id = door_count
 	doors[door_count] = door
+	door_cells[Vector2i(c, r)] = door
 	door_count += 1
 	door.state_changed.connect(_on_door_changed)
 	if _is_wall(c - 1, r) and _is_wall(c + 1, r):
@@ -185,6 +235,10 @@ func _spawn_player(pos: Vector3) -> void:
 	p.position = pos + Vector3(0, 0.05, 0)
 	p.rotation_degrees.y = 90.0
 	add_child(p)
+	player_node = p
+	p.get_node("Head/Camera3D/Flashlight").visible = false
+	runner_light = false
+	runner_pos = pos
 	if not is_runner:
 		ghost = p
 		ghost_pos = p.position
@@ -240,6 +294,17 @@ func _build_hud() -> void:
 	objective_label.position = Vector2(20, 16)
 	objective_label.add_theme_font_size_override("font_size", 24)
 	layer.add_child(objective_label)
+
+	alarm_label.anchor_left = 1.0
+	alarm_label.anchor_right = 1.0
+	alarm_label.offset_left = -320.0
+	alarm_label.offset_right = -20.0
+	alarm_label.offset_top = 16.0
+	alarm_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	alarm_label.add_theme_font_size_override("font_size", 30)
+	alarm_label.visible = not is_runner
+	layer.add_child(alarm_label)
+
 	layer.add_child(win_label)
 	win_label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	win_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -247,6 +312,7 @@ func _build_hud() -> void:
 	win_label.add_theme_font_size_override("font_size", 48)
 	win_label.visible = false
 	_update_objective()
+	_update_alarm()
 
 func _update_objective() -> void:
 	if not is_runner:
@@ -262,7 +328,7 @@ func _show_win(time_taken: float) -> void:
 	var hint := "Press R to play again"
 	if Net.is_online():
 		hint = "Host: press R to return to the lobby" if multiplayer.is_server() else "Waiting for the host..."
-	win_label.text = "HEIST COMPLETE!\nTime: %.1f s\n\n%s" % [time_taken, hint]
+	win_label.text = "HEIST COMPLETE!\nTime: %.1f s   Alarms: %d/%d\n\n%s" % [time_taken, alarm, ALARM_MAX, hint]
 	win_label.visible = true
 
 # ---------- local events (Runner) ----------
@@ -285,6 +351,8 @@ func _on_remote_door(id: int, open: bool, side: float) -> void:
 		doors[id].set_state(open, side)
 
 func _on_runner_state(pos: Vector3, yaw: float, pitch: float, light: bool) -> void:
+	runner_pos = pos
+	runner_light = light
 	if ghost == null:
 		return
 	ghost_pos = pos
@@ -301,3 +369,122 @@ func _on_event(kind: String, value: float) -> void:
 			_update_objective()
 		"won":
 			_show_win(value)
+		"timeout":
+			_show_lose("Time ran out!")
+		"loud":
+			if guard != null:
+				guard.hear(runner_pos)
+		"caught":
+			_show_lose("Caught by the guard!")
+		"alarm":
+			alarm = int(value)
+			_update_alarm()
+		"alarm_lose":
+			_show_lose("Too many alarms!")
+		"lights":
+			set_lights(value > 0.5)
+
+func _find_cell(ch: String) -> Vector2i:
+	for r in MAP.size():
+		var row: String = MAP[r]
+		var c := row.find(ch)
+		if c != -1:
+			return Vector2i(c, r)
+	return Vector2i(-1, -1)
+
+func _show_lose(reason: String) -> void:
+	if won:
+		return
+	won = true
+	objective_label.visible = false
+	var hint := "Press R to play again"
+	if Net.is_online():
+		hint = "Host: press R to return to the lobby" if multiplayer.is_server() else "Waiting for the host..."
+	win_label.text = "HEIST FAILED\n%s\n\n%s" % [reason, hint]
+	win_label.visible = true
+
+func _spawn_guard() -> void:
+	var wps: Array = [
+		Vector2i(14, 12), Vector2i(14, 19), Vector2i(24, 19), Vector2i(24, 15),
+		Vector2i(24, 21), Vector2i(24, 19), Vector2i(14, 19), Vector2i(14, 5),
+	]
+	guard = preload("res://scripts/guard.gd").new()
+	add_child(guard)
+	guard.setup(self, MAP, door_cells, wps, multiplayer.is_server())
+
+func _on_guard_state(pos: Vector3, yaw: float) -> void:
+	if guard != null:
+		guard.set_net_state(pos, yaw)
+
+func _on_loud() -> void:
+	if multiplayer.is_server():
+		if guard != null:
+			guard.hear(runner_pos)
+	else:
+		Net.send_event("loud", 0.0)
+
+func on_runner_caught() -> void:
+	if won:
+		return
+	_show_lose("Caught by the guard!")
+	Net.send_event("caught", 0.0)
+
+func add_alarm(n: int) -> void:
+	if not multiplayer.is_server() or won:
+		return
+	alarm += n
+	_update_alarm()
+	Net.send_event("alarm", float(alarm))
+	if alarm >= ALARM_MAX:
+		_show_lose("Too many alarms!")
+		Net.send_event("alarm_lose", 0.0)
+
+func _update_alarm() -> void:
+	alarm_label.text = "ALARM  %d / %d" % [alarm, ALARM_MAX]
+	alarm_label.add_theme_color_override("font_color", Color(1.0, 1.0 - alarm / float(ALARM_MAX), 0.2))
+
+func _setup_lighting() -> void:
+	sun = get_node_or_null("DirectionalLight3D") as DirectionalLight3D
+	if sun == null:
+		sun = DirectionalLight3D.new()
+		sun.rotation_degrees = Vector3(-60, 30, 0)
+		add_child(sun)
+	sun.shadow_enabled = false
+	env = Environment.new()
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = Color.BLACK
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color.WHITE
+	var we := WorldEnvironment.new()
+	we.environment = env
+	add_child(we)
+	panel_mat.albedo_color = Color(1.0, 1.0, 0.9)
+	panel_mat.emission = Color(1.0, 1.0, 0.9)
+	panel_mat.emission_energy_multiplier = 1.5
+	set_lights(true)
+
+func set_lights(on: bool) -> void:
+	lights_on = on
+	env.ambient_light_energy = LIGHT_AMBIENT if on else 0.0
+	sun.light_energy = LIGHT_SUN if on else 0.0
+	panel_mat.emission_enabled = on
+
+func _make_ceiling(cols: int, rows: int) -> void:
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.8, 0.8, 0.82)
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(cols * CELL, 0.2, rows * CELL)
+	mesh.material = mat
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.position = Vector3(cols * CELL / 2.0, WALL_HEIGHT + 0.1, rows * CELL / 2.0)
+	add_child(mi)
+
+func _make_light_panel(pos: Vector3) -> void:
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(1.2, 0.06, 1.2)
+	mesh.material = panel_mat
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.position = pos + Vector3(0, WALL_HEIGHT - 0.03, 0)
+	add_child(mi)
