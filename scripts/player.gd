@@ -2,14 +2,25 @@ extends CharacterBody3D
 
 const SPEED := 4.0
 const MOUSE_SENS := 0.0025
+const SEND_INTERVAL := 1.0 / 30.0
+
+# true = this is just a "ghost" of the Runner shown to Handlers
+var is_remote := false
 
 @onready var head: Node3D = $Head
 @onready var camera: Camera3D = $Head/Camera3D
 @onready var flashlight: SpotLight3D = $Head/Camera3D/Flashlight
 
 var interact_ray := RayCast3D.new()
+var send_timer := 0.0
 
 func _ready() -> void:
+	if is_remote:
+		set_physics_process(false)
+		set_process_unhandled_input(false)
+		collision_layer = 0
+		collision_mask = 0
+		return
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	interact_ray.target_position = Vector3(0, 0, -2.5)
 	interact_ray.add_exception(self)
@@ -51,3 +62,9 @@ func _physics_process(delta: float) -> void:
 	velocity.x = direction.x * SPEED
 	velocity.z = direction.z * SPEED
 	move_and_slide()
+
+	if Net.is_online():
+		send_timer += delta
+		if send_timer >= SEND_INTERVAL:
+			send_timer = 0.0
+			Net.send_runner_state(global_position, rotation.y, head.rotation.x, flashlight.visible)

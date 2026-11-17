@@ -2,6 +2,7 @@ extends Node3D
 
 const DoorScript := preload("res://scripts/door.gd")
 const TargetScript := preload("res://scripts/target.gd")
+const PlayerScene := preload("res://scenes/player.tscn")
 
 const CELL := 2.0
 const WALL_HEIGHT := 3.0
@@ -9,26 +10,47 @@ const WALL_HEIGHT := 3.0
 # Legend: # wall   . floor   D door   P player start / escape   T target
 # Every row MUST have the same length.
 const MAP := [
-	"#########################",
-	"#......#.......#........#",
-	"#......#.......#........#",
-	"#......#.......D........#",
-	"#......#.......#........#",
-	"#......#.......#........#",
-	"###D#######D#######D#####",
-	"#P......................#",
-	"####D#########D######D###",
-	"#.........#.......#.....#",
-	"#.........#.......#.....#",
-	"#.........#.......D.....#",
-	"#.........#.......#...T.#",
-	"#.........#.......#.....#",
-	"#########################",
+	"################################",
+	"#...........#...################",
+	"#...........#..................#",
+	"#...........#................P.#",
+	"#...........#..................#",
+	"#...........D...################",
+	"#...........#...#..........#####",
+	"#...........#...#..........#####",
+	"#...........#...#..........#####",
+	"#...........#...D..........#####",
+	"#############...#..........#####",
+	"#...............#..........#####",
+	"#...............################",
+	"#...............#..............#",
+	"#############...#..............#",
+	"#...........#...#..............#",
+	"#...........#...#..............#",
+	"#...........#...#..............#",
+	"#...........#...#..............#",
+	"#...........D...D..............#",
+	"#...........#...#..............#",
+	"#...........#...#...........T..#",
+	"#...........#...#..............#",
+	"#...........#...#..............#",
+	"#############...################",
+	"################################",
 ]
 
 var wall_mesh := BoxMesh.new()
 var wall_shape := BoxShape3D.new()
 var floor_mat := StandardMaterial3D.new()
+
+var my_role: String = "Runner"
+var is_runner := true
+var doors := {}
+var door_count := 0
+var target_body: Node = null
+var ghost = null
+var ghost_pos := Vector3.ZERO
+var ghost_yaw := 0.0
+var ghost_pitch := 0.0
 
 var has_target := false
 var won := false
@@ -37,6 +59,9 @@ var objective_label := Label.new()
 var win_label := Label.new()
 
 func _ready() -> void:
+	my_role = Net.roles.get(multiplayer.get_unique_id(), "Runner")
+	is_runner = my_role == "Runner"
+
 	var wall_mat := StandardMaterial3D.new()
 	wall_mat.albedo_color = Color(0.55, 0.55, 0.6)
 	floor_mat.albedo_color = Color(0.25, 0.25, 0.28)
@@ -46,15 +71,29 @@ func _ready() -> void:
 	_build()
 	_build_hud()
 
+	Net.door_state.connect(_on_remote_door)
+	Net.runner_state.connect(_on_runner_state)
+	Net.event_received.connect(_on_event)
+
 func _process(delta: float) -> void:
-	if not won:
+	if not won and is_runner:
 		elapsed += delta
+	if ghost != null:
+		var t := clampf(delta * 25.0, 0.0, 1.0)
+		ghost.position = ghost.position.lerp(ghost_pos, t)
+		ghost.rotation.y = lerp_angle(ghost.rotation.y, ghost_yaw, t)
+		var head: Node3D = ghost.get_node("Head")
+		head.rotation.x = lerpf(head.rotation.x, ghost_pitch, t)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if won and event is InputEventKey and event.pressed and not event.echo:
 		if event.physical_keycode == KEY_R:
-			get_tree().reload_current_scene()
+			if Net.is_online():
+				Net.return_to_lobby()
+			else:
+				get_tree().reload_current_scene()
 
+# ---------- building ----------
 func _build() -> void:
 	var first: String = MAP[0]
 	var cols := first.length()
@@ -117,6 +156,10 @@ func _make_door(c: int, r: int, pos: Vector3) -> void:
 	var door = DoorScript.new()
 	door.door_width = CELL
 	door.door_height = WALL_HEIGHT
+	door.door_id = door_count
+	doors[door_count] = door
+	door_count += 1
+	door.state_changed.connect(_on_door_changed)
 	if _is_wall(c - 1, r) and _is_wall(c + 1, r):
 		# wall runs left-right: hinge on the left edge
 		door.position = pos + Vector3(-CELL / 2.0, 0, 0)
@@ -128,10 +171,16 @@ func _make_door(c: int, r: int, pos: Vector3) -> void:
 	add_child(door)
 
 func _spawn_player(pos: Vector3) -> void:
-	var player := preload("res://scenes/player.tscn").instantiate()
-	player.position = pos + Vector3(0, 0.05, 0)
-	player.rotation_degrees.y = -90.0
-	add_child(player)
+	var p = PlayerScene.instantiate()
+	p.is_remote = not is_runner
+	p.position = pos + Vector3(0, 0.05, 0)
+	p.rotation_degrees.y = 90.0
+	add_child(p)
+	if not is_runner:
+		ghost = p
+		ghost_pos = p.position
+		ghost_yaw = p.rotation.y
+		ghost_pitch = 0.0
 
 func _make_target(pos: Vector3) -> void:
 	var mat := StandardMaterial3D.new()
@@ -151,6 +200,7 @@ func _make_target(pos: Vector3) -> void:
 	body.add_child(mi)
 	body.add_child(cs)
 	body.grabbed.connect(_on_target_grabbed)
+	target_body = body
 	add_child(body)
 
 func _make_escape(pos: Vector3) -> void:
@@ -174,6 +224,7 @@ func _make_escape(pos: Vector3) -> void:
 	area.body_entered.connect(_on_escape_entered)
 	add_child(area)
 
+# ---------- HUD ----------
 func _build_hud() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
@@ -189,18 +240,55 @@ func _build_hud() -> void:
 	_update_objective()
 
 func _update_objective() -> void:
-	if has_target:
+	if not is_runner:
+		objective_label.text = "You are the %s.\nYou are watching the Runner's view." % my_role
+	elif has_target:
 		objective_label.text = "Got it! Get back to the green tile."
 	else:
 		objective_label.text = "Find the yellow cube. Press E to grab."
 
+func _show_win(time_taken: float) -> void:
+	won = true
+	objective_label.visible = false
+	var hint := "Press R to play again"
+	if Net.is_online():
+		hint = "Host: press R to return to the lobby" if multiplayer.is_server() else "Waiting for the host..."
+	win_label.text = "HEIST COMPLETE!\nTime: %.1f s\n\n%s" % [time_taken, hint]
+	win_label.visible = true
+
+# ---------- local events (Runner) ----------
+func _on_door_changed(id: int, open: bool, side: float) -> void:
+	Net.send_door(id, open, side)
+
 func _on_target_grabbed() -> void:
 	has_target = true
 	_update_objective()
+	Net.send_event("grabbed", 0.0)
 
 func _on_escape_entered(body: Node3D) -> void:
-	if has_target and not won and body is CharacterBody3D:
-		won = true
-		objective_label.visible = false
-		win_label.text = "HEIST COMPLETE!\nTime: %.1f s\n\nPress R to play again" % elapsed
-		win_label.visible = true
+	if is_runner and has_target and not won and body is CharacterBody3D:
+		_show_win(elapsed)
+		Net.send_event("won", elapsed)
+
+# ---------- remote events (everyone else) ----------
+func _on_remote_door(id: int, open: bool, side: float) -> void:
+	if doors.has(id):
+		doors[id].set_state(open, side)
+
+func _on_runner_state(pos: Vector3, yaw: float, pitch: float, light: bool) -> void:
+	if ghost == null:
+		return
+	ghost_pos = pos
+	ghost_yaw = yaw
+	ghost_pitch = pitch
+	ghost.get_node("Head/Camera3D/Flashlight").visible = light
+
+func _on_event(kind: String, value: float) -> void:
+	match kind:
+		"grabbed":
+			has_target = true
+			if is_instance_valid(target_body):
+				target_body.queue_free()
+			_update_objective()
+		"won":
+			_show_win(value)

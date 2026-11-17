@@ -9,6 +9,9 @@ signal roles_changed
 signal joined
 signal connection_failed
 signal server_lost
+signal runner_state(pos: Vector3, yaw: float, pitch: float, light: bool)
+signal door_state(id: int, open: bool, side: float)
+signal event_received(kind: String, value: float)
 
 var players: Dictionary = {}  # peer_id -> name
 var roles: Dictionary = {}    # peer_id -> role
@@ -19,6 +22,9 @@ func _ready() -> void:
 	multiplayer.connected_to_server.connect(_on_connected_to_server)
 	multiplayer.connection_failed.connect(_on_connection_failed)
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
+
+func is_online() -> bool:
+	return multiplayer.multiplayer_peer is ENetMultiplayerPeer
 
 func host(player_name: String) -> Error:
 	my_name = _clean_name(player_name)
@@ -61,6 +67,27 @@ func assign_roles() -> void:
 		else:
 			new_roles[ids[i]] = ROLE_ORDER[i - 1]
 	_sync_roles.rpc(new_roles)
+
+func start_heist() -> void:
+	if multiplayer.is_server() and not roles.is_empty():
+		_begin_heist.rpc()
+
+func return_to_lobby() -> void:
+	if multiplayer.is_server():
+		_back_to_lobby.rpc()
+
+# --- sending helpers (only send when online) ---
+func send_runner_state(pos: Vector3, yaw: float, pitch: float, light: bool) -> void:
+	if is_online():
+		_runner_state.rpc(pos, yaw, pitch, light)
+
+func send_door(id: int, open: bool, side: float) -> void:
+	if is_online():
+		_door_state.rpc(id, open, side)
+
+func send_event(kind: String, value: float) -> void:
+	if is_online():
+		_event.rpc(kind, value)
 
 func _clean_name(n: String) -> String:
 	var s := n.strip_edges().substr(0, 20)
@@ -105,3 +132,25 @@ func _sync_players(new_players: Dictionary) -> void:
 func _sync_roles(new_roles: Dictionary) -> void:
 	roles = new_roles
 	roles_changed.emit()
+
+@rpc("authority", "call_local", "reliable")
+func _begin_heist() -> void:
+	get_tree().change_scene_to_file("res://scenes/building.tscn")
+
+@rpc("authority", "call_local", "reliable")
+func _back_to_lobby() -> void:
+	get_tree().change_scene_to_file("res://scenes/main_menu.tscn")
+
+@rpc("any_peer", "unreliable")
+func _runner_state(pos: Vector3, yaw: float, pitch: float, light: bool) -> void:
+	if roles.get(multiplayer.get_remote_sender_id(), "") != "Runner":
+		return
+	runner_state.emit(pos, yaw, pitch, light)
+
+@rpc("any_peer", "reliable")
+func _door_state(id: int, open: bool, side: float) -> void:
+	door_state.emit(id, open, side)
+
+@rpc("any_peer", "reliable")
+func _event(kind: String, value: float) -> void:
+	event_received.emit(kind, value)
