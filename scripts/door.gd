@@ -2,26 +2,29 @@ class_name Door
 extends AnimatableBody3D
 
 signal state_changed(id: int, open: bool, side: float)
+signal locked_attempt(id: int)
 
 @export var door_width := 2.0
 @export var door_height := 3.0
 @export var locked := false
 
 var door_id := -1
+var door_color := Color(0.75, 0.45, 0.15)
+var material: Material = null
 var is_open := false
 var closed_y := 0.0
-var tween: Tween
 var angle := 0.0
+var tween: Tween
 
 func _ready() -> void:
 	closed_y = rotation_degrees.y
 	var size := Vector3(door_width, door_height, 0.15)
 
 	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(0.75, 0.45, 0.15)
+	mat.albedo_color = door_color
 	var mesh := BoxMesh.new()
 	mesh.size = size
-	mesh.material = mat
+	mesh.material = material if material != null else mat
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
 	mi.position = Vector3(door_width / 2.0, door_height / 2.0, 0)
@@ -34,9 +37,10 @@ func _ready() -> void:
 	cs.position = mi.position
 	add_child(cs)
 
-# Called by the local player pressing E.
-func interact(from_pos: Vector3 = Vector3.ZERO) -> void:
-	if locked:
+# Called by the local player pressing E. A locked door asks for a code instead.
+func interact(from_pos: Vector3 = Vector3.ZERO, force := false) -> void:
+	if locked and not is_open and not force:
+		locked_attempt.emit(door_id)
 		return
 	var side := 1.0
 	if not is_open:

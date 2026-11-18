@@ -38,6 +38,13 @@ const MAP := [
 	"################################",
 ]
 
+const DOOR_INFO := {
+	Vector2i(12, 5): {"room": "ACCOUNTING", "color": Color(0.75, 0.2, 0.2)},
+	Vector2i(16, 9): {"room": "BREAK ROOM", "color": Color(0.2, 0.65, 0.3)},
+	Vector2i(12, 19): {"room": "HR", "color": Color(0.2, 0.4, 0.85)},
+	Vector2i(16, 19): {"room": "EXECUTIVE OFFICE", "color": Color(0.5, 0.25, 0.7)},
+}
+
 var wall_mesh := BoxMesh.new()
 var wall_shape := BoxShape3D.new()
 var floor_mat := StandardMaterial3D.new()
@@ -80,6 +87,11 @@ const CAM_FACING := ["W", "S", "E", "N"]
 var cam_cells := {}
 var cam_system = null
 
+var locksmith = null
+var keypad = null
+var door_rooms := {}
+var has_locksmith := false
+
 func _ready() -> void:
 	my_role = Net.roles.get(multiplayer.get_unique_id(), "Runner")
 	is_runner = my_role == "Runner"
@@ -101,7 +113,7 @@ func _ready() -> void:
 	if not is_runner and ghost != null:
 		var feed := preload("res://scripts/feed_view.gd").new()
 		add_child(feed)
-		feed.setup(ghost.get_node("Head/Camera3D"), my_role == "Eyes")
+		feed.setup(ghost.get_node("Head/Camera3D"), my_role == "Eyes" or my_role == "Locksmith")
 	
 	if my_role == "Navigator":
 		var bp_layer := CanvasLayer.new()
@@ -114,6 +126,7 @@ func _ready() -> void:
 		blueprint.setup(MAP, randi() % 4, randi() % 2 == 0, _find_cell("T"))
 	
 	_spawn_guard()
+	_setup_locks()
 	cam_system = preload("res://scripts/cam_system.gd").new()
 	add_child(cam_system)
 	cam_system.setup(self, cam_cells, CAM_FACING, multiplayer.is_server(), WALL_HEIGHT)
@@ -226,6 +239,10 @@ func _make_door(c: int, r: int, pos: Vector3) -> void:
 	var door = DoorScript.new()
 	door.door_width = CELL
 	door.door_height = WALL_HEIGHT
+	var info: Dictionary = DOOR_INFO.get(Vector2i(c, r), {"room": "STORAGE", "color": Color(0.6, 0.6, 0.6)})
+	door.door_color = info["color"]
+	door_rooms[door_count] = info["room"]
+	_make_plaques(pos, info["room"], info["color"], not (_is_wall(c - 1, r) and _is_wall(c + 1, r)))
 	door.door_id = door_count
 	doors[door_count] = door
 	door_cells[Vector2i(c, r)] = door
@@ -407,6 +424,14 @@ func _on_event(kind: String, value: float) -> void:
 		"camstate":
 			if cam_system != null:
 				cam_system.apply_state(value)
+		"guess":
+			if multiplayer.is_server():
+				_check_guess(floori(value / 10000.0), "%04d" % (int(value) % 10000))
+		"unlock":
+			_unlock_door(int(value))
+		"badcode":
+			if keypad != null:
+				keypad.show_wrong()
 
 func _find_cell(ch: String) -> Vector2i:
 	for r in MAP.size():
@@ -518,3 +543,87 @@ func _make_light_panel(pos: Vector3) -> void:
 
 func alarm_fraction() -> float:
 	return float(alarm) / ALARM_MAX 
+
+func _setup_locks() -> void:
+	has_locksmith = Net.roles.values().has("Locksmith")
+	locksmith = preload("res://scripts/locksmith_data.gd").new()
+	locksmith.generate(Net.heist_seed, door_rooms)
+	for id in doors:
+		doors[id].locked = true
+		doors[id].locked_attempt.connect(_on_locked_attempt)
+	if is_runner:
+		keypad = preload("res://scripts/keypad.gd").new()
+		add_child(keypad)
+		keypad.submitted.connect(_on_keypad_submitted)
+		keypad.closed.connect(_on_keypad_closed)
+		if not has_locksmith:
+			keypad.notes = locksmith.notebook_text()
+	if my_role == "Locksmith":
+		var view := preload("res://scripts/locksmith_view.gd").new()
+		add_child(view)
+		view.setup(locksmith)
+
+func _on_locked_attempt(id: int) -> void:
+	if is_runner and keypad != null and not won and not keypad.visible:
+		player_node.input_locked = true
+		keypad.open(id)
+
+func _on_keypad_closed() -> void:
+	if player_node != null:
+		player_node.input_locked = false
+
+func _on_keypad_submitted(id: int, code: String) -> void:
+	if multiplayer.is_server():
+		_check_guess(id, code)
+	else:
+		Net.send_event("guess", float(id * 10000 + int(code)))
+
+# host only: validates a code the Runner typed
+func _check_guess(id: int, code: String) -> void:
+	if won or not locksmith.codes.has(id):
+		return
+	if code == locksmith.codes[id]:
+		_unlock_door(id)
+		Net.send_event("unlock", float(id))
+	else:
+		add_alarm(1)
+		if keypad != null:
+			keypad.show_wrong()
+		Net.send_event("badcode", float(id))
+
+func _unlock_door(id: int) -> void:
+	if doors.has(id):
+		doors[id].locked = false
+	if is_runner and keypad != null and keypad.visible and keypad.door_id == id:
+		keypad.close()
+		doors[id].interact(player_node.global_position)
+
+func _make_plaques(pos: Vector3, room: String, color: Color, vertical_wall: bool) -> void:
+	var text := room.replace(" ", "\n")
+	if vertical_wall:
+		_make_plaque(pos + Vector3(1.0, 1.7, -1.9), 90.0, text, color)
+		_make_plaque(pos + Vector3(-1.0, 1.7, -1.9), -90.0, text, color)
+	else:
+		_make_plaque(pos + Vector3(1.9, 1.7, 1.0), 0.0, text, color)
+		_make_plaque(pos + Vector3(1.9, 1.7, -1.0), 180.0, text, color)
+
+func _make_plaque(p: Vector3, yaw: float, text: String, color: Color) -> void:
+	var root := Node3D.new()
+	root.position = p
+	root.rotation_degrees.y = yaw
+	add_child(root)
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = color
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(1.4, 0.8, 0.05)
+	mesh.material = mat
+	var plate := MeshInstance3D.new()
+	plate.mesh = mesh
+	plate.position.z = 0.025
+	root.add_child(plate)
+	var label := Label3D.new()
+	label.text = text
+	label.font_size = 56
+	label.pixel_size = 0.005
+	label.position.z = 0.06
+	root.add_child(label)

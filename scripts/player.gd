@@ -6,6 +6,7 @@ const SEND_INTERVAL := 1.0 / 30.0
 
 # true = this is just a "ghost" of the Runner shown to Handlers
 var is_remote := false
+var input_locked := false
 
 @onready var head: Node3D = $Head
 @onready var camera: Camera3D = $Head/Camera3D
@@ -39,6 +40,8 @@ func _ready() -> void:
 	camera.add_child(interact_ray)
 
 func _unhandled_input(event: InputEvent) -> void:
+	if input_locked:
+		return
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		rotate_y(-event.relative.x * MOUSE_SENS)
 		head.rotate_x(-event.relative.y * MOUSE_SENS)
@@ -65,10 +68,11 @@ func _physics_process(delta: float) -> void:
 		velocity += get_gravity() * delta
 
 	var input_dir := Vector2.ZERO
-	if Input.is_physical_key_pressed(KEY_W): input_dir.y -= 1
-	if Input.is_physical_key_pressed(KEY_S): input_dir.y += 1
-	if Input.is_physical_key_pressed(KEY_A): input_dir.x -= 1
-	if Input.is_physical_key_pressed(KEY_D): input_dir.x += 1
+	if not input_locked:
+		if Input.is_physical_key_pressed(KEY_W): input_dir.y -= 1
+		if Input.is_physical_key_pressed(KEY_S): input_dir.y += 1
+		if Input.is_physical_key_pressed(KEY_A): input_dir.x -= 1
+		if Input.is_physical_key_pressed(KEY_D): input_dir.x += 1
 
 	var direction := (transform.basis * Vector3(input_dir.x, 0, input_dir.y)).normalized()
 	velocity.x = direction.x * SPEED

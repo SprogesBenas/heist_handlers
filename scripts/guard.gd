@@ -178,7 +178,7 @@ func _follow_path(delta: float, speed: float) -> bool:
 	if door_cells.has(next):
 		var door = door_cells[next]
 		if not door.is_open:
-			door.interact(global_position)
+			door.interact(global_position, true)
 	var target := _cell_pos(next)
 	var to := target - global_position
 	to.y = 0.0

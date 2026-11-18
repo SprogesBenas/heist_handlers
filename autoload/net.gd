@@ -20,6 +20,7 @@ var players: Dictionary = {}  # peer_id -> name
 var roles: Dictionary = {}    # peer_id -> role
 var my_name := "Player"
 var lobby_id := 0             # Steam lobby ID, 0 when not using Steam
+var heist_seed := 0
 
 func _ready() -> void:
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
@@ -136,7 +137,7 @@ func assign_roles() -> void:
 
 func start_heist() -> void:
 	if multiplayer.is_server() and not roles.is_empty():
-		_begin_heist.rpc()
+		_begin_heist.rpc(randi())
 
 func return_to_lobby() -> void:
 	if multiplayer.is_server():
@@ -203,7 +204,8 @@ func _sync_roles(new_roles: Dictionary) -> void:
 	roles_changed.emit()
 
 @rpc("authority", "call_local", "reliable")
-func _begin_heist() -> void:
+func _begin_heist(seed_value: int) -> void:
+	heist_seed = seed_value
 	get_tree().change_scene_to_file("res://scenes/building.tscn")
 
 @rpc("authority", "call_local", "reliable")
