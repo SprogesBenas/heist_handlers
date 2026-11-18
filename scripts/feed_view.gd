@@ -11,20 +11,35 @@ var cam := Camera3D.new()
 var rect := TextureRect.new()
 var mat := ShaderMaterial.new()
 var level := 1
+var is_pip := false
 var _timer := 0.0
 var _main_vp: Viewport
 
-func setup(source: Camera3D) -> void:
+# pip = true: a small picture-in-picture (used on the Eyes screen)
+func setup(source: Camera3D, pip := false) -> void:
 	source_cam = source
-	layer = 0
+	is_pip = pip
+	layer = 1 if pip else 0
 	_main_vp = get_viewport()
 	_main_vp.disable_3d = true   # the big window only shows the grainy feed
 	cam.fov = source.fov
-	cam.cull_mask = 3
+	cam.cull_mask = 3            # hide the Runner's own body from his feed
 	sub.add_child(cam)
 	add_child(sub)
 	cam.current = true
-	rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	if pip:
+		rect.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+		rect.offset_left = -430.0
+		rect.offset_right = -10.0
+		rect.offset_top = 60.0
+		rect.offset_bottom = 296.0
+		var tag := Label.new()
+		tag.text = "RUNNER CAM"
+		tag.add_theme_font_size_override("font_size", 18)
+		tag.position = Vector2(6, 2)
+		rect.add_child(tag)
+	else:
+		rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	rect.stretch_mode = TextureRect.STRETCH_SCALE
 	rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
@@ -49,8 +64,10 @@ func _process(delta: float) -> void:
 		_timer = 0.0
 		sub.render_target_update_mode = SubViewport.UPDATE_ONCE
 
-# debug: keys 1-4 change the quality level
+# debug: keys 1-4 change the quality level (not on the Eyes screen, where 1-4 select cameras)
 func _unhandled_input(event: InputEvent) -> void:
+	if is_pip:
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		match event.physical_keycode:
 			KEY_1: set_quality(0)
@@ -59,6 +76,5 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_4: set_quality(3)
 
 func _exit_tree() -> void:
-	# important: otherwise the next heist as Runner would render nothing
 	if is_instance_valid(_main_vp):
 		_main_vp.disable_3d = false

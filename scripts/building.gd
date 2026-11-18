@@ -98,10 +98,10 @@ func _ready() -> void:
 		var mic_hud := preload("res://scripts/mic_hud.gd").new()
 		add_child(mic_hud)
 	
-	if not is_runner and ghost != null and my_role != "Eyes":
+	if not is_runner and ghost != null:
 		var feed := preload("res://scripts/feed_view.gd").new()
 		add_child(feed)
-		feed.setup(ghost.get_node("Head/Camera3D"))
+		feed.setup(ghost.get_node("Head/Camera3D"), my_role == "Eyes")
 	
 	if my_role == "Navigator":
 		var bp_layer := CanvasLayer.new()

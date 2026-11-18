@@ -27,6 +27,7 @@ func setup(cam_system: Node) -> void:
 	grid.columns = 2 if n <= 4 else 3
 	grid.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	grid.offset_bottom = -40.0
+	grid.offset_right = -440.0
 	grid.add_theme_constant_override("h_separation", 8)
 	grid.add_theme_constant_override("v_separation", 8)
 	add_child(grid)
@@ -48,7 +49,7 @@ func setup(cam_system: Node) -> void:
 		var rect := TextureRect.new()
 		rect.texture = sub.get_texture()
 		rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		rect.stretch_mode = TextureRect.STRETCH_SCALE
+		rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 		rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 		rect.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		rect.size_flags_vertical = Control.SIZE_EXPAND_FILL
