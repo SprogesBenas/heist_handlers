@@ -1,0 +1,220 @@
+extends Node3D
+
+signal mode_changed(i: int, new_mode: int)
+
+enum Mode { LIVE, FROZEN, SWAPPED, RECHARGE }
+
+const CELL := 2.0
+const RANGE := 14.0          # a camera can't build suspicion beyond this distance
+const FOV_COS := 0.77        # about 40 degrees to each side
+const SPOT_TIME := 5.0
+const SPOT_LOCK := 8.0
+const FREEZE_TIME := 8.0
+const RECHARGE_TIME := 15.0
+const SWAP_TIME := 60.0      # a swapped camera slowly fills; full = tampering alarm
+
+var building: Node = null
+var authority := true
+var mounts: Array = []
+var suspicion: Array = []
+var spot_lock: Array = []
+var last_sent: Array = []
+var flash_t: Array = []
+var mode: Array = []
+var mode_t: Array = []
+var frozen_empty: Array = []
+var sees_now: Array = []
+
+func setup(b: Node, cells: Dictionary, facing: Array, is_auth: bool, wall_h: float) -> void:
+	building = b
+	authority = is_auth
+	var dirs := {"E": Vector3(1, 0, 0), "W": Vector3(-1, 0, 0), "S": Vector3(0, 0, 1), "N": Vector3(0, 0, -1)}
+
+	var body_mat := StandardMaterial3D.new()
+	body_mat.albedo_color = Color(0.15, 0.15, 0.17)
+	var lens_mat := StandardMaterial3D.new()
+	lens_mat.albedo_color = Color(0.9, 0.1, 0.1)
+	lens_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var body_mesh := BoxMesh.new()
+	body_mesh.size = Vector3(0.3, 0.25, 0.5)
+	body_mesh.material = body_mat
+	var lens_mesh := BoxMesh.new()
+	lens_mesh.size = Vector3(0.12, 0.12, 0.05)
+	lens_mesh.material = lens_mat
+
+	var n := 1
+	while cells.has(n):
+		var cell: Vector2i = cells[n]
+		var f: String = facing[n - 1] if n - 1 < facing.size() else "S"
+		var d: Vector3 = dirs[f]
+		var m := Node3D.new()
+		add_child(m)
+		m.position = Vector3((cell.x + 0.5) * CELL, wall_h - 0.4, (cell.y + 0.5) * CELL)
+		m.rotation = Vector3(deg_to_rad(-20.0), atan2(-d.x, -d.z), 0.0)
+		# visibility layer 2: hidden from the camera tiles so they don't film themselves
+		var body := MeshInstance3D.new()
+		body.mesh = body_mesh
+		body.position = Vector3(0, 0, -0.1)
+		body.layers = 2
+		m.add_child(body)
+		var lens := MeshInstance3D.new()
+		lens.mesh = lens_mesh
+		lens.position = Vector3(0, 0, -0.37)
+		lens.layers = 2
+		m.add_child(lens)
+		var label := Label3D.new()
+		label.text = str(n)
+		label.font_size = 96
+		label.pixel_size = 0.006
+		label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		label.modulate = Color(1.0, 0.9, 0.3)
+		label.position = Vector3(0, -0.4, 0)
+		label.layers = 2
+		m.add_child(label)
+		mounts.append(m)
+		suspicion.append(0.0)
+		spot_lock.append(0.0)
+		last_sent.append(-1.0)
+		flash_t.append(0.0)
+		mode.append(Mode.LIVE)
+		mode_t.append(0.0)
+		frozen_empty.append(false)
+		sees_now.append(false)
+		n += 1
+
+func _process(delta: float) -> void:
+	for i in mounts.size():
+		flash_t[i] = maxf(0.0, flash_t[i] - delta)
+		mode_t[i] = maxf(0.0, mode_t[i] - delta)
+
+func _physics_process(delta: float) -> void:
+	if not authority or building == null or building.won:
+		return
+	var rp: Vector3 = building.runner_pos
+	var spot_time: float = SPOT_TIME * (1.0 - 0.5 * building.alarm_fraction())
+	for i in mounts.size():
+		spot_lock[i] = maxf(0.0, spot_lock[i] - delta)
+		var in_view: bool = _sees(mounts[i], rp)
+		sees_now[i] = in_view
+
+		if mode[i] == Mode.FROZEN and mode_t[i] <= 0.0:
+			_change_mode(i, Mode.RECHARGE, RECHARGE_TIME)
+		elif mode[i] == Mode.RECHARGE and mode_t[i] <= 0.0:
+			_change_mode(i, Mode.LIVE, 0.0)
+
+		if mode[i] == Mode.SWAPPED:
+			suspicion[i] = minf(suspicion[i] + delta / SWAP_TIME, 1.0)
+			if suspicion[i] >= 1.0:
+				_tampering(i)
+		elif mode[i] == Mode.FROZEN and frozen_empty[i]:
+			pass   # frozen on an empty frame: suspicion holds still
+		else:
+			_live_suspicion(i, in_view, delta, spot_time, rp)
+		_sync(i)
+
+func _live_suspicion(i: int, in_view: bool, delta: float, spot_time: float, rp: Vector3) -> void:
+	if spot_lock[i] <= 0.0 and in_view:
+		suspicion[i] = minf(suspicion[i] + delta / spot_time, 1.0)
+	else:
+		suspicion[i] = maxf(suspicion[i] - delta / 3.0, 0.0)
+	if suspicion[i] >= 1.0:
+		_spotted(i, rp)
+
+func _sees(m: Node3D, rp: Vector3) -> bool:
+	var origin := m.global_position
+	var target := rp + Vector3(0, 1.2, 0)
+	var to := target - origin
+	var dist := to.length()
+	if dist > RANGE or dist < 0.5:
+		return false
+	var dir := to / dist
+	if (-m.global_transform.basis.z).dot(dir) < FOV_COS:
+		return false
+	var q := PhysicsRayQueryParameters3D.create(origin, target - dir * 0.5)
+	return get_world_3d().direct_space_state.intersect_ray(q).is_empty()
+
+func _spotted(i: int, rp: Vector3) -> void:
+	suspicion[i] = 0.0
+	spot_lock[i] = SPOT_LOCK
+	flash_t[i] = 2.0
+	_sync(i)
+	building.add_alarm(2)
+	if building.guard != null:
+		building.guard.rush(rp)
+	Net.send_event("spotted", float(i + 1))
+
+func _tampering(i: int) -> void:
+	suspicion[i] = 0.0
+	flash_t[i] = 2.0
+	building.add_alarm(2)
+	if building.guard != null:
+		var p: Vector3 = mounts[i].global_position
+		building.guard.rush(Vector3(p.x, 0.0, p.z))
+	_change_mode(i, Mode.RECHARGE, RECHARGE_TIME)
+	Net.send_event("spotted", float(i + 1))
+
+# ---------- tools ----------
+func request_tool(i: int, code: int) -> void:   # code 1 = freeze, 2 = swap
+	if authority:
+		_handle_request(i, code)
+	else:
+		Net.send_event("tool", float(i + 1) + code / 10.0)
+
+func handle_request_value(value: float) -> void:
+	if not authority:
+		return
+	var idx := int(value)
+	_handle_request(idx - 1, roundi((value - idx) * 10.0))
+
+func _handle_request(i: int, code: int) -> void:
+	if i < 0 or i >= mounts.size() or building.won:
+		return
+	if code == 1 and mode[i] == Mode.LIVE:
+		_change_mode(i, Mode.FROZEN, FREEZE_TIME)
+	elif code == 2:
+		if mode[i] == Mode.LIVE:
+			_change_mode(i, Mode.SWAPPED, 0.0)
+		elif mode[i] == Mode.SWAPPED:
+			_change_mode(i, Mode.LIVE, 0.0)
+
+func _change_mode(i: int, m: int, t: float) -> void:
+	mode[i] = m
+	mode_t[i] = t
+	if m == Mode.FROZEN:
+		frozen_empty[i] = not sees_now[i]
+	mode_changed.emit(i, m)
+	if authority:
+		Net.send_event("camstate", float(i + 1) + m / 10.0)
+
+func apply_state(value: float) -> void:
+	if authority:
+		return
+	var idx := int(value)
+	var m := roundi((value - idx) * 10.0)
+	if idx < 1 or idx > mounts.size():
+		return
+	var t := 0.0
+	if m == Mode.FROZEN:
+		t = FREEZE_TIME
+	elif m == Mode.RECHARGE:
+		t = RECHARGE_TIME
+	mode[idx - 1] = m
+	mode_t[idx - 1] = t
+	mode_changed.emit(idx - 1, m)
+
+# ---------- suspicion sync (host to everyone) ----------
+func _sync(i: int) -> void:
+	var q := roundf(suspicion[i] * 20.0)
+	if q != last_sent[i]:
+		last_sent[i] = q
+		Net.send_event("cam", float(i + 1) + q / 21.0)
+
+func apply_sync(value: float) -> void:
+	var idx := int(value)
+	var q := roundi((value - idx) * 21.0)
+	if idx >= 1 and idx <= suspicion.size():
+		suspicion[idx - 1] = q / 20.0
+
+func flash(i: int) -> void:
+	if i >= 0 and i < flash_t.size():
+		flash_t[i] = 2.0

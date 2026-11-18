@@ -232,3 +232,7 @@ func _bfs(start: Vector2i, goal: Vector2i) -> Array:
 		result.push_front(c)
 		c = prev[c]
 	return result
+
+func rush(pos: Vector3) -> void:
+	if authority and state != State.CHASE:
+		investigate(pos)

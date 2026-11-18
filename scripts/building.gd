@@ -11,9 +11,9 @@ const WALL_HEIGHT := 4.0
 # Every row MUST have the same length.
 const MAP := [
 	"################################",
-	"#...........#...################",
-	"#...........#.l................#",
-	"#..l.....l..#......l...l...l.P.#",
+	"#...........#..2################",
+	"#...........#.l...............1#",
+	"#..l.....l..#......l...l...l..P#",
 	"#...........#..................#",
 	"#...........D...################",
 	"#...........#.l.#..........#####",
@@ -23,7 +23,7 @@ const MAP := [
 	"#############.l.#..l....l..#####",
 	"#...............#..........#####",
 	"#..l..l..l......################",
-	"#...............#..............#",
+	"#3..............#..............#",
 	"#############.l.#..............#",
 	"#...........#...#...l......l...#",
 	"#...........#...#..............#",
@@ -34,7 +34,7 @@ const MAP := [
 	"#..l.....l..#...#...l......lT..#",
 	"#...........#.l.#..............#",
 	"#...........#...#..............#",
-	"#############...################",
+	"#############4..################",
 	"################################",
 ]
 
@@ -76,6 +76,10 @@ var env: Environment
 var sun: DirectionalLight3D
 var panel_mat := StandardMaterial3D.new()
 
+const CAM_FACING := ["W", "S", "E", "N"]
+var cam_cells := {}
+var cam_system = null
+
 func _ready() -> void:
 	my_role = Net.roles.get(multiplayer.get_unique_id(), "Runner")
 	is_runner = my_role == "Runner"
@@ -94,7 +98,7 @@ func _ready() -> void:
 		var mic_hud := preload("res://scripts/mic_hud.gd").new()
 		add_child(mic_hud)
 	
-	if not is_runner and ghost != null:
+	if not is_runner and ghost != null and my_role != "Eyes":
 		var feed := preload("res://scripts/feed_view.gd").new()
 		add_child(feed)
 		feed.setup(ghost.get_node("Head/Camera3D"))
@@ -110,6 +114,13 @@ func _ready() -> void:
 		blueprint.setup(MAP, randi() % 4, randi() % 2 == 0, _find_cell("T"))
 	
 	_spawn_guard()
+	cam_system = preload("res://scripts/cam_system.gd").new()
+	add_child(cam_system)
+	cam_system.setup(self, cam_cells, CAM_FACING, multiplayer.is_server(), WALL_HEIGHT)
+	if my_role == "Eyes":
+		var eyes := preload("res://scripts/eyes_view.gd").new()
+		add_child(eyes)
+		eyes.setup(cam_system)
 	Net.guard_state.connect(_on_guard_state)
 	if is_runner:
 		Mic.loud_started.connect(_on_loud)
@@ -173,6 +184,7 @@ func _build() -> void:
 					_make_escape(pos)
 				"T": _make_target(pos)
 				"l": _make_light_panel(pos)
+				"1", "2", "3", "4", "5", "6", "7", "8": cam_cells[int(row[c])] = Vector2i(c, r)
 
 func _is_wall(c: int, r: int) -> bool:
 	if r < 0 or r >= MAP.size():
@@ -316,7 +328,7 @@ func _build_hud() -> void:
 
 func _update_objective() -> void:
 	if not is_runner:
-		objective_label.text = "You are the %s.\nYou are watching the Runner's view." % my_role
+		objective_label.text = "You are the Eyes. Watch the cameras." if my_role == "Eyes" else "You are the %s.\nYou are watching the Runner's view." % my_role
 	elif has_target:
 		objective_label.text = "Got it! Get back to the green tile."
 	else:
@@ -383,6 +395,18 @@ func _on_event(kind: String, value: float) -> void:
 			_show_lose("Too many alarms!")
 		"lights":
 			set_lights(value > 0.5)
+		"cam":
+			if cam_system != null:
+				cam_system.apply_sync(value)
+		"spotted":
+			if cam_system != null:
+				cam_system.flash(int(value) - 1)
+		"tool":
+			if cam_system != null:
+				cam_system.handle_request_value(value)
+		"camstate":
+			if cam_system != null:
+				cam_system.apply_state(value)
 
 func _find_cell(ch: String) -> Vector2i:
 	for r in MAP.size():
@@ -405,8 +429,11 @@ func _show_lose(reason: String) -> void:
 
 func _spawn_guard() -> void:
 	var wps: Array = [
-		Vector2i(14, 12), Vector2i(14, 19), Vector2i(24, 19), Vector2i(24, 15),
-		Vector2i(24, 21), Vector2i(24, 19), Vector2i(14, 19), Vector2i(14, 5),
+		Vector2i(14, 12), Vector2i(6, 12), Vector2i(14, 12), Vector2i(14, 5),
+		Vector2i(6, 5), Vector2i(14, 5), Vector2i(14, 9), Vector2i(22, 9),
+		Vector2i(14, 9), Vector2i(14, 19), Vector2i(24, 19), Vector2i(24, 15),
+		Vector2i(24, 21), Vector2i(24, 19), Vector2i(14, 19), Vector2i(6, 19),
+		Vector2i(14, 19),
 	]
 	guard = preload("res://scripts/guard.gd").new()
 	add_child(guard)
@@ -488,3 +515,6 @@ func _make_light_panel(pos: Vector3) -> void:
 	mi.mesh = mesh
 	mi.position = pos + Vector3(0, WALL_HEIGHT - 0.03, 0)
 	add_child(mi)
+
+func alarm_fraction() -> float:
+	return float(alarm) / ALARM_MAX 

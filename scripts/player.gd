@@ -15,12 +15,24 @@ var interact_ray := RayCast3D.new()
 var send_timer := 0.0
 
 func _ready() -> void:
+	var mesh := CapsuleMesh.new()
+	mesh.radius = 0.35
+	mesh.height = 1.8
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.95, 0.5, 0.1)
+	mesh.material = mat
+	var body := MeshInstance3D.new()
+	body.mesh = mesh
+	body.position.y = 0.9
+	body.layers = 4   # visibility layer 3: cameras see it, the Runner's own view doesn't
+	add_child(body)
 	if is_remote:
 		set_physics_process(false)
 		set_process_unhandled_input(false)
 		collision_layer = 0
 		collision_mask = 0
 		return
+	camera.cull_mask = 3
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	interact_ray.target_position = Vector3(0, 0, -2.5)
 	interact_ray.add_exception(self)

@@ -20,6 +20,7 @@ func setup(source: Camera3D) -> void:
 	_main_vp = get_viewport()
 	_main_vp.disable_3d = true   # the big window only shows the grainy feed
 	cam.fov = source.fov
+	cam.cull_mask = 3
 	sub.add_child(cam)
 	add_child(sub)
 	cam.current = true
