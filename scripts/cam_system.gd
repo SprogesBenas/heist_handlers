@@ -5,9 +5,10 @@ signal mode_changed(i: int, new_mode: int)
 enum Mode { LIVE, FROZEN, SWAPPED, RECHARGE }
 
 const CELL := 2.0
-const RANGE := 14.0          # a camera can't build suspicion beyond this distance
+const RANGE := 40.0          # beyond this distance a camera gains no suspicion at all
+const NEAR_DIST := 4.0       # closer than this a camera charges at its full rate
 const FOV_COS := 0.77        # about 40 degrees to each side
-const SPOT_TIME := 5.0
+const SPOT_TIME := 5.0       # seconds to spot the Runner at the full rate
 const SPOT_LOCK := 8.0
 const FREEZE_TIME := 8.0
 const RECHARGE_TIME := 15.0
@@ -91,11 +92,11 @@ func _physics_process(delta: float) -> void:
 	if not authority or building == null or building.won:
 		return
 	var rp: Vector3 = building.runner_pos
-	var spot_time: float = SPOT_TIME * (1.0 - 0.5 * building.alarm_fraction())
+	var alarm_mult: float = 1.0 + building.alarm_fraction()   # 1x with no alarms, 2x at the maximum
 	for i in mounts.size():
 		spot_lock[i] = maxf(0.0, spot_lock[i] - delta)
-		var in_view: bool = _sees(mounts[i], rp)
-		sees_now[i] = in_view
+		var vis: float = _view_factor(mounts[i], rp)
+		sees_now[i] = vis > 0.0
 
 		if mode[i] == Mode.FROZEN and mode_t[i] <= 0.0:
 			_change_mode(i, Mode.RECHARGE, RECHARGE_TIME)
@@ -109,29 +110,32 @@ func _physics_process(delta: float) -> void:
 		elif mode[i] == Mode.FROZEN and frozen_empty[i]:
 			pass   # frozen on an empty frame: suspicion holds still
 		else:
-			_live_suspicion(i, in_view, delta, spot_time, rp)
+			_live_suspicion(i, vis, delta, alarm_mult, rp)
 		_sync(i)
 
-func _live_suspicion(i: int, in_view: bool, delta: float, spot_time: float, rp: Vector3) -> void:
-	if spot_lock[i] <= 0.0 and in_view:
-		suspicion[i] = minf(suspicion[i] + delta / spot_time, 1.0)
+func _live_suspicion(i: int, vis: float, delta: float, alarm_mult: float, rp: Vector3) -> void:
+	if spot_lock[i] <= 0.0 and vis > 0.0:
+		suspicion[i] = minf(suspicion[i] + delta / SPOT_TIME * vis * alarm_mult, 1.0)
 	else:
 		suspicion[i] = maxf(suspicion[i] - delta / 3.0, 0.0)
 	if suspicion[i] >= 1.0:
 		_spotted(i, rp)
 
-func _sees(m: Node3D, rp: Vector3) -> bool:
+# 0 = the camera can't see the Runner, otherwise 0..1: the closer he is, the bigger
+func _view_factor(m: Node3D, rp: Vector3) -> float:
 	var origin := m.global_position
 	var target := rp + Vector3(0, 1.2, 0)
 	var to := target - origin
 	var dist := to.length()
-	if dist > RANGE or dist < 0.5:
-		return false
+	if dist >= RANGE or dist < 0.5:
+		return 0.0
 	var dir := to / dist
 	if (-m.global_transform.basis.z).dot(dir) < FOV_COS:
-		return false
+		return 0.0
 	var q := PhysicsRayQueryParameters3D.create(origin, target - dir * 0.5)
-	return get_world_3d().direct_space_state.intersect_ray(q).is_empty()
+	if not get_world_3d().direct_space_state.intersect_ray(q).is_empty():
+		return 0.0
+	return clampf((RANGE - dist) / (RANGE - NEAR_DIST), 0.0, 1.0)
 
 func _spotted(i: int, rp: Vector3) -> void:
 	suspicion[i] = 0.0

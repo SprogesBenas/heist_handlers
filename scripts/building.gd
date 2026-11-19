@@ -1,49 +1,22 @@
 extends Node3D
 
 const DoorScript := preload("res://scripts/door.gd")
+const DOOR_MODEL_PATH := "res://assets/office_door.glb"
 const TargetScript := preload("res://scripts/target.gd")
 const PlayerScene := preload("res://scenes/player.tscn")
 
 const CELL := 2.0
 const WALL_HEIGHT := 4.0
 
-# Legend: # wall   . floor   D door   P player start / escape   T target
-# Every row MUST have the same length.
-const MAP := [
-	"################################",
-	"#...........#..2################",
-	"#...........#.l...............1#",
-	"#..l.....l..#......l...l...l..P#",
-	"#...........#..................#",
-	"#...........D...################",
-	"#...........#.l.#..........#####",
-	"#..l.....l..#...#..l....l..#####",
-	"#...........#...#..........#####",
-	"#...........#...D..........#####",
-	"#############.l.#..l....l..#####",
-	"#...............#..........#####",
-	"#..l..l..l......################",
-	"#3..............#..............#",
-	"#############.l.#..............#",
-	"#...........#...#...l......l...#",
-	"#...........#...#..............#",
-	"#..l.....l..#...#..............#",
-	"#...........#.l.#...l......l...#",
-	"#...........D...D..............#",
-	"#...........#...#..............#",
-	"#..l.....l..#...#...l......lT..#",
-	"#...........#.l.#..............#",
-	"#...........#...#..............#",
-	"#############4..################",
-	"################################",
-]
+# everything level-specific comes from the level file (see _load_level and levels/level_01.gd)
+const LEVEL_FILES := ["res://levels/level_01.gd"]
+var level_index := 0
+var level: Dictionary = {}
+var MAP: Array = []
+var DOOR_INFO: Dictionary = {}
+var CAM_FACING: Array = []
+var HEIST_TIME := 900.0
 
-const DOOR_INFO := {
-	Vector2i(12, 5): {"room": "ACCOUNTING", "color": Color(0.75, 0.2, 0.2)},
-	Vector2i(16, 9): {"room": "BREAK ROOM", "color": Color(0.2, 0.65, 0.3)},
-	Vector2i(12, 19): {"room": "HR", "color": Color(0.2, 0.4, 0.85)},
-	Vector2i(16, 19): {"room": "EXECUTIVE OFFICE", "color": Color(0.5, 0.25, 0.7)},
-}
 
 var wall_mesh := BoxMesh.new()
 var wall_shape := BoxShape3D.new()
@@ -70,29 +43,30 @@ var won := false
 var elapsed := 0.0
 var objective_label := Label.new()
 var win_label := Label.new()
-const HEIST_TIME := 240.0
 var clock := 0.0
 var blueprint = null
 const ALARM_MAX := 10
 var alarm := 0
 var alarm_label := Label.new()
 const LIGHT_AMBIENT := 0.6
+const BLACKOUT_TIME := 20.0   # how long the Hacker's Lights Out lasts
 const LIGHT_SUN := 0.7
 var lights_on := true
 var env: Environment
 var sun: DirectionalLight3D
 var panel_mat := StandardMaterial3D.new()
 
-const CAM_FACING := ["W", "S", "E", "N"]
 var cam_cells := {}
 var cam_system = null
 
 var locksmith = null
 var keypad = null
 var door_rooms := {}
+var door_centers := {}
 var has_locksmith := false
 
 func _ready() -> void:
+	_load_level()
 	my_role = Net.roles.get(multiplayer.get_unique_id(), "Runner")
 	is_runner = my_role == "Runner"
 
@@ -110,11 +84,19 @@ func _ready() -> void:
 		var mic_hud := preload("res://scripts/mic_hud.gd").new()
 		add_child(mic_hud)
 	
-	if not is_runner and ghost != null:
+	if not is_runner and ghost != null and my_role != "Hacker":
 		var feed := preload("res://scripts/feed_view.gd").new()
 		add_child(feed)
 		feed.setup(ghost.get_node("Head/Camera3D"), my_role == "Eyes" or my_role == "Locksmith")
 	
+	if my_role == "Hacker":
+		var rooms_list: Array = []
+		for id in door_rooms:
+			rooms_list.append({"id": id, "name": door_rooms[id]})
+		var hv := preload("res://scripts/hacker_view.gd").new()
+		add_child(hv)
+		hv.setup(self, rooms_list)
+
 	if my_role == "Navigator":
 		var bp_layer := CanvasLayer.new()
 		add_child(bp_layer)
@@ -163,9 +145,6 @@ func _process(delta: float) -> void:
 		head.rotation.x = lerpf(head.rotation.x, ghost_pitch, t)
 		
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_L:
-		set_lights(not lights_on)
-		Net.send_event("lights", 1.0 if lights_on else 0.0)
 	if won and event is InputEventKey and event.pressed and not event.echo:
 		if event.physical_keycode == KEY_R:
 			if Net.is_online():
@@ -239,9 +218,14 @@ func _make_door(c: int, r: int, pos: Vector3) -> void:
 	var door = DoorScript.new()
 	door.door_width = CELL
 	door.door_height = WALL_HEIGHT
+	if ResourceLoader.exists(DOOR_MODEL_PATH):
+		door.model_scene = load(DOOR_MODEL_PATH)
+		_make_lintel(pos, DoorScript.leaf_height(CELL))
 	var info: Dictionary = DOOR_INFO.get(Vector2i(c, r), {"room": "STORAGE", "color": Color(0.6, 0.6, 0.6)})
 	door.door_color = info["color"]
+	door.room_dir = info.get("dir", Vector3.ZERO)
 	door_rooms[door_count] = info["room"]
+	door_centers[door_count] = pos
 	_make_plaques(pos, info["room"], info["color"], not (_is_wall(c - 1, r) and _is_wall(c + 1, r)))
 	door.door_id = door_count
 	doors[door_count] = door
@@ -345,7 +329,13 @@ func _build_hud() -> void:
 
 func _update_objective() -> void:
 	if not is_runner:
-		objective_label.text = "You are the Eyes. Watch the cameras." if my_role == "Eyes" else "You are the %s.\nYou are watching the Runner's view." % my_role
+		match my_role:
+			"Eyes":
+				objective_label.text = "You are the Eyes. Watch the cameras."
+			"Hacker":
+				objective_label.text = "You are the Hacker. You can't see anything: trust your team."
+			_:
+				objective_label.text = "You are the %s.\nYou are watching the Runner's view." % my_role
 	elif has_target:
 		objective_label.text = "Got it! Get back to the green tile."
 	else:
@@ -408,8 +398,6 @@ func _on_event(kind: String, value: float) -> void:
 		"alarm":
 			alarm = int(value)
 			_update_alarm()
-		"alarm_lose":
-			_show_lose("Too many alarms!")
 		"lights":
 			set_lights(value > 0.5)
 		"cam":
@@ -429,6 +417,11 @@ func _on_event(kind: String, value: float) -> void:
 				_check_guess(floori(value / 10000.0), "%04d" % (int(value) % 10000))
 		"unlock":
 			_unlock_door(int(value))
+		"hack":
+			if multiplayer.is_server():
+				_do_hack(floori(value / 100.0), int(value) % 100)
+		"relock":
+			_relock(int(value))
 		"badcode":
 			if keypad != null:
 				keypad.show_wrong()
@@ -453,13 +446,7 @@ func _show_lose(reason: String) -> void:
 	win_label.visible = true
 
 func _spawn_guard() -> void:
-	var wps: Array = [
-		Vector2i(14, 12), Vector2i(6, 12), Vector2i(14, 12), Vector2i(14, 5),
-		Vector2i(6, 5), Vector2i(14, 5), Vector2i(14, 9), Vector2i(22, 9),
-		Vector2i(14, 9), Vector2i(14, 19), Vector2i(24, 19), Vector2i(24, 15),
-		Vector2i(24, 21), Vector2i(24, 19), Vector2i(14, 19), Vector2i(6, 19),
-		Vector2i(14, 19),
-	]
+	var wps: Array = level["GUARD_WAYPOINTS"]
 	guard = preload("res://scripts/guard.gd").new()
 	add_child(guard)
 	guard.setup(self, MAP, door_cells, wps, multiplayer.is_server())
@@ -484,15 +471,14 @@ func on_runner_caught() -> void:
 func add_alarm(n: int) -> void:
 	if not multiplayer.is_server() or won:
 		return
-	alarm += n
+	# capped at ALARM_MAX: reaching it does NOT end the heist, the guard just gets
+	# more suspicious and faster (see guard.gd)
+	alarm = mini(alarm + n, ALARM_MAX)
 	_update_alarm()
 	Net.send_event("alarm", float(alarm))
-	if alarm >= ALARM_MAX:
-		_show_lose("Too many alarms!")
-		Net.send_event("alarm_lose", 0.0)
 
 func _update_alarm() -> void:
-	alarm_label.text = "ALARM  %d / %d" % [alarm, ALARM_MAX]
+	alarm_label.text = "ALARM  %d / %d%s" % [alarm, ALARM_MAX, "  MAX" if alarm >= ALARM_MAX else ""]
 	alarm_label.add_theme_color_override("font_color", Color(1.0, 1.0 - alarm / float(ALARM_MAX), 0.2))
 
 func _setup_lighting() -> void:
@@ -541,13 +527,16 @@ func _make_light_panel(pos: Vector3) -> void:
 	mi.position = pos + Vector3(0, WALL_HEIGHT - 0.03, 0)
 	add_child(mi)
 
+func alarm_maxed() -> bool:
+	return alarm >= ALARM_MAX
+
 func alarm_fraction() -> float:
 	return float(alarm) / ALARM_MAX 
 
 func _setup_locks() -> void:
 	has_locksmith = Net.roles.values().has("Locksmith")
 	locksmith = preload("res://scripts/locksmith_data.gd").new()
-	locksmith.generate(Net.heist_seed, door_rooms)
+	locksmith.generate(Net.heist_seed, door_rooms, level)
 	for id in doors:
 		doors[id].locked = true
 		doors[id].locked_attempt.connect(_on_locked_attempt)
@@ -596,7 +585,8 @@ func _unlock_door(id: int) -> void:
 		doors[id].locked = false
 	if is_runner and keypad != null and keypad.visible and keypad.door_id == id:
 		keypad.close()
-		doors[id].interact(player_node.global_position)
+		if not doors[id].is_open:
+			doors[id].interact(player_node.global_position)
 
 func _make_plaques(pos: Vector3, room: String, color: Color, vertical_wall: bool) -> void:
 	var text := room.replace(" ", "\n")
@@ -627,3 +617,83 @@ func _make_plaque(p: Vector3, yaw: float, text: String, color: Color) -> void:
 	label.pixel_size = 0.005
 	label.position.z = 0.06
 	root.add_child(label)
+
+# host only: the guard walked out of a room. Close the door and lock it again.
+func secure_door(id: int) -> void:
+	if not doors.has(id):
+		return
+	var door = doors[id]
+	if door.is_open:
+		door.interact(door.global_position, true)   # swings it shut and syncs to everyone
+	_relock(id)
+	Net.send_event("relock", float(id))
+
+func _relock(id: int) -> void:
+	if doors.has(id):
+		doors[id].locked = true
+
+# the door model is shorter than the wall: fill the space above it with a solid block
+func _make_lintel(pos: Vector3, leaf_h: float) -> void:
+	var h := WALL_HEIGHT - leaf_h
+	if h <= 0.01:
+		return
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(CELL, h, CELL)
+	mesh.material = wall_mesh.material
+	var shape := BoxShape3D.new()
+	shape.size = mesh.size
+	var body := StaticBody3D.new()
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	var cs := CollisionShape3D.new()
+	cs.shape = shape
+	body.add_child(mi)
+	body.add_child(cs)
+	body.position = pos + Vector3(0, leaf_h + h / 2.0, 0)
+	add_child(body)
+
+# reads the level file: the map, doors, cameras, guard route, time limit and documents
+func _load_level() -> void:
+	var path: String = LEVEL_FILES[level_index % LEVEL_FILES.size()]
+	var script: Script = load(path)
+	level = script.get_script_constant_map()
+	MAP = level["MAP"]
+	DOOR_INFO = level["DOORS"]
+	CAM_FACING = level["CAM_FACING"]
+	HEIST_TIME = level["TIME_LIMIT"]
+
+# ---------- the Hacker's abilities (the host does the work) ----------
+# ability 1 = Lights Out, 2 = Open Door (target = door id), 3 = Ring Phone (target = door id)
+func request_hack(ability: int, target: int) -> void:
+	if multiplayer.is_server():
+		_do_hack(ability, target)
+	else:
+		Net.send_event("hack", float(ability * 100 + target))
+
+func _do_hack(ability: int, target: int) -> void:
+	if won:
+		return
+	match ability:
+		1:
+			if lights_on:
+				set_lights(false)
+				Net.send_event("lights", 0.0)
+				get_tree().create_timer(BLACKOUT_TIME).timeout.connect(_end_blackout)
+		2:
+			if doors.has(target):
+				var door = doors[target]
+				door.locked = false
+				if not door.is_open:
+					# from the hall side, so it swings into the room
+					door.interact(door_centers[target] - door.room_dir * 2.0, true)
+				_unlock_door(target)
+				Net.send_event("unlock", float(target))
+		3:
+			if guard != null and door_centers.has(target):
+				guard.rush(door_centers[target] + doors[target].room_dir * 6.0)
+
+func _end_blackout() -> void:
+	if won or lights_on:
+		return
+	set_lights(true)
+	Net.send_event("lights", 1.0)
