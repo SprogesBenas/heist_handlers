@@ -117,8 +117,7 @@ func _play(peer_id: int, samples: PackedFloat32Array) -> void:
 	var frames := Codec.to_output(samples, out_rate, GAIN)
 	var queued: int = int(v["cap"]) - pb.get_frames_available()
 	if queued > int(out_rate * MAX_QUEUED_SEC):
-		pb.clear_buffer()
-		queued = 0
+		return   # too much is already waiting (burst / clock drift): drop this packet, the speaker catches up
 	if queued < 64:   # speaker was empty: add a small cushion first
 		var cushion := PackedVector2Array()
 		cushion.resize(int(out_rate * PREFILL_SEC))
