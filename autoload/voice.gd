@@ -1,35 +1,45 @@
 extends Node
-# In-game voice chat using Steam Voice. Created by net.gd (it lives at /root/Net/Voice).
+# In-game voice chat. Created by net.gd (it lives at /root/Net/Voice). Steam is NOT used for voice.
 #
-# SENDING: while the lobby/heist is online and the mic is not muted, every frame we ask Steam
-#          for compressed mic audio and send it to everybody with an RPC (host relays it).
-# RECEIVING: every sender gets their own AudioStreamPlayer; we decompress and push the audio in.
-# MUTING: "muted" simply means we stop recording and sending. Later, game events (the mic cable
-#          sabotage) will call Voice.set_muted(true).
+# SENDING:   mic (from the Mic autoload) -> mono 16 kHz -> ADPCM packets (voice_codec.gd) -> RPC to everyone
+#            (the host relays). Silence is not sent.
+# RECEIVING: every sender gets their own AudioStreamPlayer. Packets are decoded, converted to the game's
+#            output sample rate and pushed into it.
+# MUTING:    "muted" just means we stop sending. Later, game events (the mic-cable sabotage) call
+#            Voice.set_muted(true).
 #
-# Everyone hears everyone. Voice has NOTHING to do with the guards: the guards only react to
-# Mic.loud_started, which only the Runner's game listens to (see building.gd).
+# Everyone hears everyone. Voice has nothing to do with the guards: they only react to Mic.loud_started,
+# which only the Runner's game listens to (see building.gd).
+
+const Codec := preload("res://autoload/voice_codec.gd")
 
 const SHOW_TEST_BUTTON := true   # TEMP: the mute test button + M key. Set to false to remove it.
 const SETTINGS_PATH := "user://voice_settings.cfg"
 const GAIN := 1.0
-const GEN_BUFFER_SEC := 0.5      # size of each speaker's playback buffer
-const MAX_QUEUED_SEC := 0.30     # if more than this is waiting, drop it so the voice doesn't lag behind
-const MAX_PACKET_BYTES := 8192
+const GATE_RMS := 0.002          # quieter than this counts as silence and isn't sent (whispers are louder)
+const HANGOVER_PACKETS := 10     # keep sending this many packets (0.4 s) after the last sound
+const GEN_BUFFER_SEC := 0.6      # size of each speaker's playback buffer
+const MAX_QUEUED_SEC := 0.35     # if more than this is waiting, drop it so the voice doesn't lag behind
+const PREFILL_SEC := 0.06        # small cushion when someone starts talking, against network jitter
+const MAX_PACKET_BYTES := 2048
 
 var muted := false
-var sample_rate := 24000
-var recording := false
 var voice_volume := 1.0   # 0.0 - 2.0, how loud the other players sound to you
 
-var _steam_ready := false
-var _decompress_args := 2
-var _voices := {}    # peer_id -> {"player": AudioStreamPlayer, "pb": AudioStreamGeneratorPlayback}
+var _codec := Codec.new()
+var _pending := PackedFloat32Array()
+var _prev_packet := PackedByteArray()
+var _gate_hang := 0
+var _mic_hooked := false
+var _voices := {}    # peer_id -> {"player": AudioStreamPlayer, "pb": AudioStreamGeneratorPlayback, "cap": int}
+
 var _btn: Button
 var _ui: Control
+var _in_opt: OptionButton
 var _out_opt: OptionButton
 var _vol_slider: HSlider
 var _vol_label: Label
+var _level_bar: ProgressBar
 var _prev_mouse := Input.MOUSE_MODE_VISIBLE
 
 func _ready() -> void:
@@ -38,108 +48,96 @@ func _ready() -> void:
 	_build_top_buttons()
 	_build_settings_panel()
 
-# Steam is set up on first use, because the SteamManager autoload may load after this node
-func _init_steam() -> void:
-	_steam_ready = true
-	var rate = Steam.callv("getVoiceOptimalSampleRate", [])
-	if rate is int and rate > 0:
-		sample_rate = clampi(rate, 11025, 48000)
-	var n := _arg_count("decompressVoice")
-	if n == 3:
-		_decompress_args = 3
-	print("[Voice] ready. sample rate %d, decompressVoice takes %d args" % [sample_rate, n])
-
-func _arg_count(method: String) -> int:
-	for m in ClassDB.class_get_method_list("Steam", true):
-		if m["name"] == method:
-			return (m["args"] as Array).size()
-	return -1
-
 func _process(_delta: float) -> void:
-	var online: bool = Net.is_online() and SteamManager.steam_ok
-	if online and not _steam_ready:
-		_init_steam()
-	var want := online and not muted
-	if want and not recording:
-		Steam.callv("startVoiceRecording", [])
-		recording = true
-	elif not want and recording:
-		Steam.callv("stopVoiceRecording", [])
-		recording = false
-	if recording:
-		_send_mic()
+	if not _mic_hooked:
+		_try_hook_mic()
+	if _ui.visible:
+		var mic := get_node_or_null("/root/Mic")
+		var db: float = mic.level_db if mic else -80.0
+		_level_bar.value = clampf((db + 60.0) / 60.0, 0.0, 1.0) * 100.0
 
 func set_muted(value: bool) -> void:
 	muted = value
 	_update_button()
 
 # ---------- sending ----------
-func _send_mic() -> void:
-	var r = Steam.callv("getVoice", [])
-	if not (r is Dictionary):
+# The Mic autoload may load after us, so we connect to it the first time it's available
+func _try_hook_mic() -> void:
+	var mic := get_node_or_null("/root/Mic")
+	if mic == null:
 		return
-	if r.has("result") and int(r["result"]) != 0:   # 0 = OK, anything else = nothing to send right now
+	_mic_hooked = true
+	if not mic.enabled:
+		push_warning("Voice: the microphone is off (Project Settings > Audio > Driver > Enable Input).")
 		return
-	var buf: PackedByteArray = r.get("buffer", PackedByteArray())
-	var written := int(r.get("written", buf.size()))
-	if written <= 0 or buf.is_empty():
-		return
-	if written < buf.size():
-		buf = buf.slice(0, written)
-	_voice_packet.rpc(buf)
+	mic.frames_captured.connect(_on_mic_frames)
 
-@rpc("any_peer", "unreliable_ordered")
+func _on_mic_frames(frames: PackedVector2Array) -> void:
+	if muted or not Net.is_online() or multiplayer.get_peers().is_empty():
+		_pending.clear()
+		_codec.reset_downsampler()
+		_gate_hang = 0
+		return
+	_pending.append_array(_codec.downsample(frames, AudioServer.get_mix_rate()))
+	while _pending.size() >= Codec.PACKET_SAMPLES:
+		var chunk := _pending.slice(0, Codec.PACKET_SAMPLES)
+		_pending = _pending.slice(Codec.PACKET_SAMPLES)
+		_handle_chunk(chunk)
+
+func _handle_chunk(chunk: PackedFloat32Array) -> void:
+	var sum := 0.0
+	for s in chunk:
+		sum += s * s
+	var rms := sqrt(sum / float(chunk.size()))
+	var packet := _codec.encode(chunk)   # always encode so the codec state stays continuous
+	if rms > GATE_RMS:
+		if _gate_hang == 0 and not _prev_packet.is_empty():
+			_voice_packet.rpc(_prev_packet)   # the packet just before, so the first syllable isn't cut
+		_gate_hang = HANGOVER_PACKETS
+	if _gate_hang > 0:
+		_voice_packet.rpc(packet)
+		_gate_hang -= 1
+	_prev_packet = packet
+
+@rpc("any_peer", "unreliable")
 func _voice_packet(data: PackedByteArray) -> void:
-	if not SteamManager.steam_ok or data.is_empty() or data.size() > MAX_PACKET_BYTES:
+	if data.size() < 4 or data.size() > MAX_PACKET_BYTES:
 		return
-	if not _steam_ready:
-		_init_steam()
-	var pcm := _decompress(data)
-	if pcm.size() < 2:
-		return
-	_play(multiplayer.get_remote_sender_id(), pcm)
+	_play(multiplayer.get_remote_sender_id(), Codec.decode(data))
 
 # ---------- receiving ----------
-func _decompress(data: PackedByteArray) -> PackedByteArray:
-	var args: Array = [data, sample_rate] if _decompress_args == 2 else [data, data.size(), sample_rate]
-	var r = Steam.callv("decompressVoice", args)
-	if not (r is Dictionary):
-		return PackedByteArray()
-	if r.has("result") and int(r["result"]) != 0:
-		return PackedByteArray()
-	var out: PackedByteArray = r.get("uncompressed", PackedByteArray())
-	var size := int(r.get("size", out.size()))
-	if size > 0 and size < out.size():
-		out = out.slice(0, size)
-	return out
-
-func _play(peer_id: int, pcm: PackedByteArray) -> void:
+func _play(peer_id: int, samples: PackedFloat32Array) -> void:
+	if samples.is_empty():
+		return
 	if not _voices.has(peer_id):
 		_make_voice(peer_id)
-	var pb: AudioStreamGeneratorPlayback = _voices[peer_id]["pb"]
-	var n := pcm.size() >> 1   # 16-bit mono samples
-	var frames := PackedVector2Array()
-	frames.resize(n)
-	for i in n:
-		var s := pcm.decode_s16(i * 2) / 32768.0 * GAIN
-		frames[i] = Vector2(s, s)
-	var capacity := int(sample_rate * GEN_BUFFER_SEC)
-	var queued := capacity - pb.get_frames_available()
-	if queued > int(sample_rate * MAX_QUEUED_SEC):
+	var v: Dictionary = _voices[peer_id]
+	var pb: AudioStreamGeneratorPlayback = v["pb"]
+	var out_rate := AudioServer.get_mix_rate()
+	var frames := Codec.to_output(samples, out_rate, GAIN)
+	var queued: int = int(v["cap"]) - pb.get_frames_available()
+	if queued > int(out_rate * MAX_QUEUED_SEC):
 		pb.clear_buffer()
-	if pb.can_push_buffer(n):
+		queued = 0
+	if queued < 64:   # speaker was empty: add a small cushion first
+		var cushion := PackedVector2Array()
+		cushion.resize(int(out_rate * PREFILL_SEC))
+		if pb.can_push_buffer(cushion.size()):
+			pb.push_buffer(cushion)
+	if pb.can_push_buffer(frames.size()):
 		pb.push_buffer(frames)
 
 func _make_voice(peer_id: int) -> void:
 	var gen := AudioStreamGenerator.new()
-	gen.mix_rate = sample_rate
+	gen.mix_rate = AudioServer.get_mix_rate()
 	gen.buffer_length = GEN_BUFFER_SEC
 	var p := AudioStreamPlayer.new()
 	p.stream = gen
 	p.volume_db = _volume_db()
 	add_child(p)
 	p.play()
-	_voices[peer_id] = {"player": p, "pb": p.get_stream_playback()}
+	var pb: AudioStreamGeneratorPlayback = p.get_stream_playback()
+	_voices[peer_id] = {"player": p, "pb": pb, "cap": pb.get_frames_available()}
 
 func _on_peer_gone(peer_id: int) -> void:
 	if _voices.has(peer_id):
@@ -152,15 +150,19 @@ func _load_settings() -> void:
 	if cfg.load(SETTINGS_PATH) != OK:
 		return
 	voice_volume = clampf(float(cfg.get_value("voice", "volume", 1.0)), 0.0, 2.0)
-	var dev := str(cfg.get_value("voice", "output_device", "Default"))
-	if dev in AudioServer.get_output_device_list():
-		AudioServer.output_device = dev
+	var out_dev := str(cfg.get_value("voice", "output_device", "Default"))
+	if out_dev in AudioServer.get_output_device_list():
+		AudioServer.output_device = out_dev
+	var in_dev := str(cfg.get_value("voice", "input_device", "Default"))
+	if in_dev in AudioServer.get_input_device_list():
+		AudioServer.input_device = in_dev
 
 func _save_settings() -> void:
 	var cfg := ConfigFile.new()
 	cfg.load(SETTINGS_PATH)   # keep anything else in the file
 	cfg.set_value("voice", "volume", voice_volume)
 	cfg.set_value("voice", "output_device", AudioServer.output_device)
+	cfg.set_value("voice", "input_device", AudioServer.input_device)
 	cfg.save(SETTINGS_PATH)
 
 func _volume_db() -> float:
@@ -234,6 +236,20 @@ func _build_settings_panel() -> void:
 	title.add_theme_font_size_override("font_size", 22)
 	box.add_child(title)
 
+	var in_lbl := Label.new()
+	in_lbl.text = "Microphone"
+	box.add_child(in_lbl)
+	_in_opt = OptionButton.new()
+	_in_opt.focus_mode = Control.FOCUS_NONE
+	_in_opt.item_selected.connect(_on_input_selected)
+	box.add_child(_in_opt)
+	_level_bar = ProgressBar.new()
+	_level_bar.show_percentage = false
+	_level_bar.min_value = 0.0
+	_level_bar.max_value = 100.0
+	_level_bar.custom_minimum_size = Vector2(0, 14)
+	box.add_child(_level_bar)
+
 	var out_lbl := Label.new()
 	out_lbl.text = "Output device (speakers / headphones)"
 	box.add_child(out_lbl)
@@ -271,13 +287,19 @@ func _toggle_panel() -> void:
 		_ui.visible = true
 
 func _refresh_devices() -> void:
-	_out_opt.clear()
-	var current := AudioServer.output_device
-	var devices := AudioServer.get_output_device_list()
+	_fill_options(_in_opt, AudioServer.get_input_device_list(), AudioServer.input_device)
+	_fill_options(_out_opt, AudioServer.get_output_device_list(), AudioServer.output_device)
+
+func _fill_options(opt: OptionButton, devices: PackedStringArray, current: String) -> void:
+	opt.clear()
 	for i in devices.size():
-		_out_opt.add_item(devices[i])
+		opt.add_item(devices[i])
 		if devices[i] == current:
-			_out_opt.select(i)
+			opt.select(i)
+
+func _on_input_selected(index: int) -> void:
+	AudioServer.input_device = _in_opt.get_item_text(index)
+	_save_settings()
 
 func _on_output_selected(index: int) -> void:
 	AudioServer.output_device = _out_opt.get_item_text(index)
