@@ -24,6 +24,10 @@ var heist_seed := 0
 
 func _ready() -> void:
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+	# in-game voice chat (see voice.gd); it must always be named "Voice" so the RPC paths match
+	var voice := preload("res://autoload/voice.gd").new()
+	voice.name = "Voice"
+	add_child(voice)
 	multiplayer.connected_to_server.connect(_on_connected_to_server)
 	multiplayer.connection_failed.connect(_on_connection_failed)
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
