@@ -49,6 +49,7 @@ const ALARM_MAX := 10
 var alarm := 0
 var alarm_label := Label.new()
 const LIGHT_AMBIENT := 0.6
+const ROOM_ORIGIN := Vector3(300.0, 0.0, 300.0)   # the Handler's bedroom, far from the building
 const BLACKOUT_TIME := 20.0   # how long the Hacker's Lights Out lasts
 const LIGHT_SUN := 0.7
 var lights_on := true
@@ -62,6 +63,7 @@ var cam_system = null
 var locksmith = null
 var keypad = null
 var door_rooms := {}
+var room = null
 var door_centers := {}
 var has_locksmith := false
 
@@ -79,32 +81,40 @@ func _ready() -> void:
 	_build()
 	_setup_lighting()
 	_build_hud()
-	
+
+	if not is_runner:
+		room = preload("res://scripts/handler_room.gd").new()
+		room.position = ROOM_ORIGIN
+		add_child(room)
+		room.setup(my_role)
+
 	if is_runner:
 		var mic_hud := preload("res://scripts/mic_hud.gd").new()
 		add_child(mic_hud)
 	
-	if not is_runner and ghost != null and my_role != "Hacker":
-		var feed := preload("res://scripts/feed_view.gd").new()
-		add_child(feed)
-		feed.setup(ghost.get_node("Head/Camera3D"), my_role == "Eyes" or my_role == "Locksmith")
+	if not is_runner and ghost != null:
+		if my_role == "Hacker":
+			room.show_no_signal()
+		else:
+			# the right monitor: the Runner's grainy feed
+			var feed := preload("res://scripts/feed_view.gd").new()
+			room.right_vp.add_child(feed)
+			feed.setup(ghost.get_node("Head/Camera3D"))
 	
 	if my_role == "Hacker":
 		var rooms_list: Array = []
 		for id in door_rooms:
 			rooms_list.append({"id": id, "name": door_rooms[id]})
 		var hv := preload("res://scripts/hacker_view.gd").new()
-		add_child(hv)
+		room.left_vp.add_child(hv)
 		hv.setup(self, rooms_list)
 
 	if my_role == "Navigator":
 		var bp_layer := CanvasLayer.new()
-		add_child(bp_layer)
+		room.left_vp.add_child(bp_layer)
 		blueprint = preload("res://scripts/blueprint.gd").new()
 		bp_layer.add_child(blueprint)
-		blueprint.set_anchors_and_offsets_preset(Control.PRESET_LEFT_WIDE)
-		blueprint.offset_top = 80
-		blueprint.offset_right = 560
+		blueprint.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		blueprint.setup(MAP, randi() % 4, randi() % 2 == 0, _find_cell("T"))
 	
 	_spawn_guard()
@@ -114,7 +124,7 @@ func _ready() -> void:
 	cam_system.setup(self, cam_cells, CAM_FACING, multiplayer.is_server(), WALL_HEIGHT)
 	if my_role == "Eyes":
 		var eyes := preload("res://scripts/eyes_view.gd").new()
-		add_child(eyes)
+		room.left_vp.add_child(eyes)
 		eyes.setup(cam_system)
 	Net.guard_state.connect(_on_guard_state)
 	if is_runner:
@@ -549,7 +559,7 @@ func _setup_locks() -> void:
 			keypad.notes = locksmith.notebook_text()
 	if my_role == "Locksmith":
 		var view := preload("res://scripts/locksmith_view.gd").new()
-		add_child(view)
+		room.left_vp.add_child(view)
 		view.setup(locksmith)
 
 func _on_locked_attempt(id: int) -> void:
@@ -588,8 +598,8 @@ func _unlock_door(id: int) -> void:
 		if not doors[id].is_open:
 			doors[id].interact(player_node.global_position)
 
-func _make_plaques(pos: Vector3, room: String, color: Color, vertical_wall: bool) -> void:
-	var text := room.replace(" ", "\n")
+func _make_plaques(pos: Vector3, room_name: String, color: Color, vertical_wall: bool) -> void:
+	var text := room_name.replace(" ", "\n")
 	if vertical_wall:
 		_make_plaque(pos + Vector3(1.0, 1.7, -1.9), 90.0, text, color)
 		_make_plaque(pos + Vector3(-1.0, 1.7, -1.9), -90.0, text, color)
