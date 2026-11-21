@@ -122,7 +122,9 @@ func _live_suspicion(i: int, vis: float, delta: float, alarm_mult: float, rp: Ve
 		_spotted(i, rp)
 
 # 0 = the camera can't see the Runner, otherwise 0..1: the closer he is, the bigger
-func _view_factor(m: Node3D, rp: Vector3) -> float:
+func _view_factor(m: Node3D, rp: Vector3, ignore_hidden := false) -> float:
+	if building.runner_hidden and not ignore_hidden:
+		return 0.0   # hiding in a box
 	var origin := m.global_position
 	var target := rp + Vector3(0, 1.2, 0)
 	var to := target - origin
@@ -136,6 +138,24 @@ func _view_factor(m: Node3D, rp: Vector3) -> float:
 	if not get_world_3d().direct_space_state.intersect_ray(q).is_empty():
 		return 0.0
 	return clampf((RANGE - dist) / (RANGE - NEAR_DIST), 0.0, 1.0)
+
+# the moment the Runner hides in a box: did a camera notice it? Returns its index, or -1.
+# - a frozen or swapped camera (Eyes did their job) doesn't see it
+# - the camera must have a clear view of him AND its bar must be filled enough. How much is enough depends on
+#   the alarm: 0 alarms = the bar must be full, 5 of 10 = half full, 10 of 10 = any bar at all.
+#   A camera that has just spotted him (bar full, it is locked for a while) counts as full.
+func camera_seeing_runner() -> int:
+	var rp: Vector3 = building.runner_pos
+	var needed: float = clampf(1.0 - building.alarm_fraction(), 0.0, 1.0)
+	for i in mounts.size():
+		if mode[i] != Mode.LIVE and mode[i] != Mode.RECHARGE:
+			continue
+		if _view_factor(mounts[i], rp, true) <= 0.0:
+			continue
+		var bar: float = 1.0 if spot_lock[i] > 0.0 else suspicion[i]
+		if bar > 0.0 and bar >= needed - 0.001:
+			return i
+	return -1
 
 func _spotted(i: int, rp: Vector3) -> void:
 	suspicion[i] = 0.0

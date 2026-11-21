@@ -15,6 +15,15 @@ var input_locked := false
 var interact_ray := RayCast3D.new()
 var send_timer := 0.0
 
+# hiding in a box (see hiding_box.gd)
+const HidingBoxScript := preload("res://scripts/hiding_box.gd")
+const HEAD_HEIGHT := 1.6
+var body_mesh: MeshInstance3D
+var hiding_box: Node = null
+var hint_label: Label
+var _saved_layer := 0
+var _saved_mask := 0
+
 func _ready() -> void:
 	var mesh := CapsuleMesh.new()
 	mesh.radius = 0.35
@@ -27,6 +36,7 @@ func _ready() -> void:
 	body.position.y = 0.9
 	body.layers = 4   # visibility layer 3: cameras see it, the Runner's own view doesn't
 	add_child(body)
+	body_mesh = body
 	if is_remote:
 		set_physics_process(false)
 		set_process_unhandled_input(false)
@@ -39,6 +49,18 @@ func _ready() -> void:
 	interact_ray.add_exception(self)
 	camera.add_child(interact_ray)
 
+	var hint_layer := CanvasLayer.new()
+	add_child(hint_layer)
+	hint_label = Label.new()
+	hint_label.text = "Hiding  -  press E to come out"
+	hint_label.add_theme_font_size_override("font_size", 26)
+	hint_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	hint_label.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	hint_label.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	hint_label.offset_top = -80.0
+	hint_label.visible = false
+	hint_layer.add_child(hint_label)
+
 func _unhandled_input(event: InputEvent) -> void:
 	if input_locked:
 		return
@@ -50,20 +72,89 @@ func _unhandled_input(event: InputEvent) -> void:
 		if event.physical_keycode == KEY_F:
 			flashlight.visible = not flashlight.visible
 		elif event.physical_keycode == KEY_E:
-			_try_interact()
+			if hiding_box != null:
+				_exit_hiding()
+			else:
+				_try_interact()
 		elif event.physical_keycode == KEY_ESCAPE:
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	elif event is InputEventMouseButton and event.pressed:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
 func _try_interact() -> void:
+	# the boxes are low, so the eye-level ray can pass over them: check for a box in front of him first
+	var box := _box_in_front()
+	if box != null:
+		_enter_hiding(box)
+		return
 	interact_ray.force_raycast_update()
 	if interact_ray.is_colliding():
 		var target := interact_ray.get_collider()
-		if target != null and target.has_method("interact"):
+		if target != null and target.is_in_group("hiding_box"):
+			_enter_hiding(target)
+		elif target != null and target.has_method("interact"):
 			target.interact(global_position)
 
+# ---------- hiding ----------
+func _box_in_front() -> Node:
+	var fwd := -global_transform.basis.z
+	fwd.y = 0.0
+	fwd = fwd.normalized()
+	var best: Node = null
+	var best_d := 2.2
+	for b in get_tree().get_nodes_in_group("hiding_box"):
+		var to: Vector3 = (b as Node3D).global_position - global_position
+		to.y = 0.0
+		var d := to.length()
+		if d < best_d and (d < 0.6 or fwd.dot(to / d) > 0.5):
+			best = b
+			best_d = d
+	return best
+
+func _enter_hiding(box: Node) -> void:
+	hiding_box = box
+	global_position = box.global_position + Vector3(0, 0.05, 0)
+	velocity = Vector3.ZERO
+	_saved_layer = collision_layer
+	_saved_mask = collision_mask
+	collision_layer = 0   # nothing bumps into the Runner (or him into the box) while he's inside
+	collision_mask = 0
+	head.position.y = HidingBoxScript.PEEK_HEIGHT   # eye level = the height of the box's peek holes
+	head.rotation.x = 0.0
+	# turn to the peek hole he was already facing most
+	var side: Vector3 = box.global_transform.basis.x
+	var fwd := -global_transform.basis.z
+	var d := side if fwd.dot(side) >= 0.0 else -side
+	rotation.y = atan2(-d.x, -d.z)
+	body_mesh.visible = false
+	hint_label.visible = true
+	var b := get_parent()
+	if b != null and b.has_method("set_runner_hidden"):
+		b.set_runner_hidden(true)
+
+func _exit_hiding() -> void:
+	var box := hiding_box
+	hiding_box = null
+	global_position = box.exit_position(-global_transform.basis.z)
+	collision_layer = _saved_layer
+	collision_mask = _saved_mask
+	head.position.y = HEAD_HEIGHT
+	body_mesh.visible = true
+	hint_label.visible = false
+	var b := get_parent()
+	if b != null and b.has_method("set_runner_hidden"):
+		b.set_runner_hidden(false)
+
+# for the Handlers' copy of the Runner (the real Runner does this himself above)
+func set_hidden_visual(h: bool) -> void:
+	body_mesh.visible = not h
+	head.position.y = HidingBoxScript.PEEK_HEIGHT if h else HEAD_HEIGHT   # the Handlers' feed camera sits low in the box too
+
 func _physics_process(delta: float) -> void:
+	if hiding_box != null:
+		velocity = Vector3.ZERO   # stay put inside the box, but keep sending the state
+		_send_state(delta)
+		return
 	if not is_on_floor():
 		velocity += get_gravity() * delta
 
@@ -78,7 +169,9 @@ func _physics_process(delta: float) -> void:
 	velocity.x = direction.x * SPEED
 	velocity.z = direction.z * SPEED
 	move_and_slide()
+	_send_state(delta)
 
+func _send_state(delta: float) -> void:
 	if Net.is_online():
 		send_timer += delta
 		if send_timer >= SEND_INTERVAL:

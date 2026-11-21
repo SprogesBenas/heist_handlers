@@ -3,14 +3,13 @@ extends Node3D
 const DoorScript := preload("res://scripts/door.gd")
 const DOOR_MODEL_PATH := "res://assets/office_door.glb"
 const TargetScript := preload("res://scripts/target.gd")
+const HidingBoxScript := preload("res://scripts/hiding_box.gd")
 const PlayerScene := preload("res://scenes/player.tscn")
 
 const CELL := 2.0
 const WALL_HEIGHT := 4.0
 
 # everything level-specific comes from the level file (see _load_level and levels/level_01.gd)
-const LEVEL_FILES := ["res://levels/level_01.gd"]
-var level_index := 0
 var level: Dictionary = {}
 var MAP: Array = []
 var DOOR_INFO: Dictionary = {}
@@ -37,6 +36,8 @@ var player_node = null
 var door_cells := {}
 var runner_pos := Vector3.ZERO
 var runner_light := true
+var runner_hidden := false          # true while the Runner is inside a hiding box
+var blocked_cells := {}             # cells (Vector2i) where a hiding box stands: the guard walks around them
 
 var has_target := false
 var won := false
@@ -63,6 +64,7 @@ var cam_system = null
 var locksmith = null
 var keypad = null
 var door_rooms := {}
+var door_locked := {}   # door id -> true if it needs a code (level file: "locked": false makes a plain door)
 var room = null
 var door_centers := {}
 var has_locksmith := false
@@ -182,11 +184,70 @@ func _build() -> void:
 				"#": _make_wall(pos)
 				"D": _make_door(c, r, pos)
 				"P":
-					_spawn_player(pos)
+					_spawn_player(pos, c, r)
 					_make_escape(pos)
+				"E": _make_elevator_tile(pos)   # fake elevator: looks like the start, does nothing
 				"T": _make_target(pos)
 				"l": _make_light_panel(pos)
 				"1", "2", "3", "4", "5", "6", "7", "8": cam_cells[int(row[c])] = Vector2i(c, r)
+	_make_hiding_boxes()
+
+# ---------- hiding boxes ----------
+func _make_hiding_boxes() -> void:
+	for spot in level.get("HIDING_SPOTS", []):
+		var cell: Vector2i = spot["cell"]
+		var box := HidingBoxScript.new()
+		box.position = Vector3((cell.x + 0.5) * CELL, 0.0, (cell.y + 0.5) * CELL)
+		# push the box against the wall next to it (both walls, in a corner)
+		var gap: float = CELL / 2.0 - HidingBoxScript.SIZE.x / 2.0
+		var west := _is_wall(cell.x - 1, cell.y)
+		var east := _is_wall(cell.x + 1, cell.y)
+		var north := _is_wall(cell.x, cell.y - 1)
+		var south := _is_wall(cell.x, cell.y + 1)
+		if west and not east:
+			box.position.x -= gap
+		elif east and not west:
+			box.position.x += gap
+		if north and not south:
+			box.position.z -= gap
+		elif south and not north:
+			box.position.z += gap
+		box.rotation_degrees.y = float(spot.get("yaw", 0.0))
+		add_child(box)
+		blocked_cells[cell] = true
+
+# called by the Runner's player when he gets into / out of a box
+func set_runner_hidden(h: bool) -> void:
+	var was := runner_hidden
+	runner_hidden = h
+	Net.send_event("hide", 1.0 if h else 0.0)
+	if h and not was:
+		_check_seen_hiding()
+
+# Host only, the moment the Runner gets into a box: did the guard or a live camera see it?
+# If so, the guard knows which box and goes to arrest him. If not, nothing happens here: the guard just
+# keeps doing what he was doing (going to where the Runner was spotted, looking around, going back to patrol).
+func _check_seen_hiding() -> void:
+	if guard == null or not guard.authority:
+		return
+	var cam := -1
+	if cam_system != null:
+		cam = cam_system.camera_seeing_runner()
+	if cam >= 0:
+		cam_system.flash(cam)
+		Net.send_event("spotted", float(cam + 1))
+	if cam >= 0 or guard.sees_runner_now():
+		guard.arrest(nearest_box_pos(runner_pos))
+
+func nearest_box_pos(pos: Vector3) -> Vector3:
+	var best := pos
+	var best_d := INF
+	for b in get_tree().get_nodes_in_group("hiding_box"):
+		var d := (b as Node3D).global_position.distance_to(pos)
+		if d < best_d:
+			best_d = d
+			best = (b as Node3D).global_position
+	return best
 
 func _is_wall(c: int, r: int) -> bool:
 	if r < 0 or r >= MAP.size():
@@ -235,6 +296,7 @@ func _make_door(c: int, r: int, pos: Vector3) -> void:
 	door.door_color = info["color"]
 	door.room_dir = info.get("dir", Vector3.ZERO)
 	door_rooms[door_count] = info["room"]
+	door_locked[door_count] = bool(info.get("locked", true))
 	door_centers[door_count] = pos
 	_make_plaques(pos, info["room"], info["color"], not (_is_wall(c - 1, r) and _is_wall(c + 1, r)))
 	door.door_id = door_count
@@ -252,11 +314,18 @@ func _make_door(c: int, r: int, pos: Vector3) -> void:
 		door.rotation_degrees.y = -90.0
 	add_child(door)
 
-func _spawn_player(pos: Vector3) -> void:
+# the Runner starts out facing the open side of his elevator (the old levels always had it to the west)
+func _start_yaw(c: int, r: int) -> float:
+	if not _is_wall(c - 1, r) and c > 0: return 90.0
+	if not _is_wall(c, r + 1) and r < MAP.size() - 1: return 180.0
+	if not _is_wall(c + 1, r): return -90.0
+	return 0.0
+
+func _spawn_player(pos: Vector3, c: int, r: int) -> void:
 	var p = PlayerScene.instantiate()
 	p.is_remote = not is_runner
 	p.position = pos + Vector3(0, 0.05, 0)
-	p.rotation_degrees.y = 90.0
+	p.rotation_degrees.y = _start_yaw(c, r)
 	add_child(p)
 	player_node = p
 	p.get_node("Head/Camera3D/Flashlight").visible = false
@@ -289,7 +358,7 @@ func _make_target(pos: Vector3) -> void:
 	target_body = body
 	add_child(body)
 
-func _make_escape(pos: Vector3) -> void:
+func _make_elevator_tile(pos: Vector3) -> void:
 	var mat := StandardMaterial3D.new()
 	mat.albedo_color = Color(0.1, 0.8, 0.3)
 	var mesh := BoxMesh.new()
@@ -300,6 +369,8 @@ func _make_escape(pos: Vector3) -> void:
 	mi.position = pos + Vector3(0, 0.01, 0)
 	add_child(mi)
 
+func _make_escape(pos: Vector3) -> void:
+	_make_elevator_tile(pos)
 	var shape := BoxShape3D.new()
 	shape.size = Vector3(CELL, 2.0, CELL)
 	var cs := CollisionShape3D.new()
@@ -403,6 +474,13 @@ func _on_event(kind: String, value: float) -> void:
 		"loud":
 			if guard != null:
 				guard.hear(runner_pos)
+		"hide":
+			var was_hidden := runner_hidden
+			runner_hidden = value > 0.5
+			if ghost != null:
+				ghost.set_hidden_visual(runner_hidden)
+			if runner_hidden and not was_hidden:
+				_check_seen_hiding()
 		"caught":
 			_show_lose("Caught by the guard!")
 		"alarm":
@@ -546,9 +624,13 @@ func alarm_fraction() -> float:
 func _setup_locks() -> void:
 	has_locksmith = Net.roles.values().has("Locksmith")
 	locksmith = preload("res://scripts/locksmith_data.gd").new()
-	locksmith.generate(Net.heist_seed, door_rooms, level)
+	var coded_rooms := {}   # only the doors that really have a code
+	for id in door_rooms:
+		if door_locked.get(id, true):
+			coded_rooms[id] = door_rooms[id]
+	locksmith.generate(Net.heist_seed, coded_rooms, level)
 	for id in doors:
-		doors[id].locked = true
+		doors[id].locked = door_locked.get(id, true)
 		doors[id].locked_attempt.connect(_on_locked_attempt)
 	if is_runner:
 		keypad = preload("res://scripts/keypad.gd").new()
@@ -640,7 +722,7 @@ func secure_door(id: int) -> void:
 
 func _relock(id: int) -> void:
 	if doors.has(id):
-		doors[id].locked = true
+		doors[id].locked = door_locked.get(id, true)
 
 # the door model is shorter than the wall: fill the space above it with a solid block
 func _make_lintel(pos: Vector3, leaf_h: float) -> void:
@@ -664,7 +746,7 @@ func _make_lintel(pos: Vector3, leaf_h: float) -> void:
 
 # reads the level file: the map, doors, cameras, guard route, time limit and documents
 func _load_level() -> void:
-	var path: String = LEVEL_FILES[level_index % LEVEL_FILES.size()]
+	var path: String = Net.LEVEL_FILES[Net.level_index % Net.LEVEL_FILES.size()]
 	var script: Script = load(path)
 	level = script.get_script_constant_map()
 	MAP = level["MAP"]

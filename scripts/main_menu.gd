@@ -11,6 +11,8 @@ var code_label := Label.new()
 var copy_btn: Button
 var roles_btn: Button
 var start_btn: Button
+var level_pick := OptionButton.new()
+var level_label := Label.new()
 
 func _ready() -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
@@ -63,12 +65,20 @@ func _ready() -> void:
 	lobby_box.add_child(player_list)
 	roles_btn = _btn("Assign roles (random)", func(): Net.assign_roles())
 	lobby_box.add_child(roles_btn)
+	level_label.add_theme_font_size_override("font_size", 22)
+	lobby_box.add_child(level_label)
+	level_pick.add_theme_font_size_override("font_size", 22)
+	for i in Net.LEVEL_FILES.size():
+		level_pick.add_item(Net.level_name(i), i)
+	level_pick.item_selected.connect(func(idx: int): Net.set_level(idx))
+	lobby_box.add_child(level_pick)
 	start_btn = _btn("Start heist", func(): Net.start_heist())
 	lobby_box.add_child(start_btn)
 	lobby_box.add_child(_btn("Leave", _on_leave))
 
 	Net.players_changed.connect(_refresh)
 	Net.roles_changed.connect(_refresh)
+	Net.level_changed.connect(_refresh)
 	Net.joined.connect(_show_lobby)
 	Net.lobby_ready.connect(_show_lobby)
 	Net.connection_failed.connect(_on_connection_failed)
@@ -108,6 +118,8 @@ func _show_lobby() -> void:
 	copy_btn.visible = is_steam
 	code_label.text = "Lobby code: %d" % Net.lobby_id
 	roles_btn.visible = multiplayer.is_server()
+	level_pick.visible = multiplayer.is_server()
+	level_label.visible = not multiplayer.is_server()
 	start_btn.visible = multiplayer.is_server()
 	_refresh()
 
@@ -143,6 +155,8 @@ func _on_server_lost() -> void:
 	_show_menu("Lost connection to the host.")
 
 func _refresh() -> void:
+	level_pick.select(Net.level_index)
+	level_label.text = "Level: %s (chosen by the host)" % Net.level_name(Net.level_index)
 	if start_btn:
 		start_btn.disabled = Net.roles.is_empty()
 	var lines := PackedStringArray()

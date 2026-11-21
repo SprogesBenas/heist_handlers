@@ -50,6 +50,19 @@ const MAP := [
 # the facing of ceiling cameras 1, 2, 3... (N, E, S or W), in the order they appear in the map
 const CAM_FACING := ["W", "S", "E", "N"]
 
+# hiding boxes: the cell (column, row) each one stands in, and "yaw" (0 or 90) = which way its two peek holes
+# point (0 = holes face east and west, 90 = north and south). A box fills its whole cell, so keep them out of
+# doorways, off the guard's route and off the cells with a camera, the target or the start.
+const HIDING_SPOTS := [
+	{"cell": Vector2i(1, 1), "yaw": 0},     # accounting, north-west corner
+	{"cell": Vector2i(1, 8), "yaw": 0},     # the empty office below it
+	{"cell": Vector2i(3, 11), "yaw": 0},    # west hallway, just off the guard's route
+	{"cell": Vector2i(20, 4), "yaw": 0},    # the long top corridor, in front of camera 1
+	{"cell": Vector2i(25, 6), "yaw": 0},    # break room
+	{"cell": Vector2i(1, 22), "yaw": 0},    # HR, south-west corner
+	{"cell": Vector2i(30, 15), "yaw": 0},   # executive office, east wall
+]
+
 # cells (column, row) the guard walks to, in order, then he starts over
 const GUARD_WAYPOINTS := [
 	Vector2i(14, 12), Vector2i(6, 12), Vector2i(14, 12), Vector2i(14, 5),

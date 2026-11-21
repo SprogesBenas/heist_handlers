@@ -3,11 +3,17 @@ extends Node
 const PORT := 7777
 const MAX_PLAYERS := 5
 const ROLE_ORDER := ["Navigator", "Eyes", "Locksmith", "Hacker"]
+# every level file, in the order the host sees them in the lobby (add new levels here)
+const LEVEL_FILES := [
+	"res://levels/level_01.gd", "res://levels/level_02.gd", "res://levels/level_03.gd",
+	"res://levels/level_04.gd", "res://levels/level_05.gd", "res://levels/level_06.gd", "res://levels/level_07.gd",
+]
 
 signal players_changed
 signal roles_changed
 signal joined
 signal lobby_ready
+signal level_changed
 signal connection_failed
 signal server_lost
 signal steam_error(message: String)
@@ -21,6 +27,7 @@ var roles: Dictionary = {}    # peer_id -> role
 var my_name := "Player"
 var lobby_id := 0             # Steam lobby ID, 0 when not using Steam
 var heist_seed := 0
+var level_index := 0   # which entry of LEVEL_FILES the next heist uses (the host picks it)
 
 func _ready() -> void:
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
@@ -139,9 +146,17 @@ func assign_roles() -> void:
 			new_roles[ids[i]] = ROLE_ORDER[i - 1]
 	_sync_roles.rpc(new_roles)
 
+func level_name(i: int) -> String:
+	var s: Script = load(LEVEL_FILES[i])
+	return str(s.get_script_constant_map().get("NAME", "Level %d" % (i + 1)))
+
+func set_level(i: int) -> void:
+	if multiplayer.is_server():
+		_sync_level.rpc(clampi(i, 0, LEVEL_FILES.size() - 1))
+
 func start_heist() -> void:
 	if multiplayer.is_server() and not roles.is_empty():
-		_begin_heist.rpc(randi())
+		_begin_heist.rpc(randi(), level_index)
 
 func return_to_lobby() -> void:
 	if multiplayer.is_server():
@@ -196,6 +211,7 @@ func _register(player_name: String) -> void:
 	players[id] = _clean_name(player_name)
 	_sync_players.rpc(players)
 	_sync_roles.rpc({})
+	_sync_level.rpc(level_index)
 
 @rpc("authority", "call_local", "reliable")
 func _sync_players(new_players: Dictionary) -> void:
@@ -208,8 +224,14 @@ func _sync_roles(new_roles: Dictionary) -> void:
 	roles_changed.emit()
 
 @rpc("authority", "call_local", "reliable")
-func _begin_heist(seed_value: int) -> void:
+func _sync_level(i: int) -> void:
+	level_index = clampi(i, 0, LEVEL_FILES.size() - 1)
+	level_changed.emit()
+
+@rpc("authority", "call_local", "reliable")
+func _begin_heist(seed_value: int, level: int) -> void:
 	heist_seed = seed_value
+	level_index = clampi(level, 0, LEVEL_FILES.size() - 1)
 	get_tree().change_scene_to_file("res://scenes/building.tscn")
 
 @rpc("authority", "call_local", "reliable")

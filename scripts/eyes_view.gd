@@ -89,7 +89,7 @@ func setup(cam_system: Node) -> void:
 		tiles.append({"sub": sub, "rect": rect, "mat": mat, "label": label, "status": status,
 				"bar": bar, "flash": flash, "timer": float(i) / n / TILE_FPS})
 
-	hint.text = "1-4: select camera     F: freeze     S: swap to recorded feed"
+	hint.text = "1-%d: select camera     F: freeze     S: swap to recorded feed" % n
 	hint.add_theme_font_size_override("font_size", 22)
 	hint.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 	hint.offset_top = -36.0
@@ -135,6 +135,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_2: selected = 1
 			KEY_3: selected = 2
 			KEY_4: selected = 3
+			KEY_5: selected = 4
+			KEY_6: selected = 5
 			KEY_F: cs.request_tool(selected, 1)
 			KEY_S: cs.request_tool(selected, 2)
 		selected = clampi(selected, 0, tiles.size() - 1)

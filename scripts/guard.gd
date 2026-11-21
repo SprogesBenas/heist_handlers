@@ -1,6 +1,6 @@
 extends Node3D
 
-enum State { PATROL, INVESTIGATE, CHASE }
+enum State { PATROL, INVESTIGATE, CHASE, ARREST }
 
 const CELL := 2.0
 const SPEED_PATROL := 1.8
@@ -16,6 +16,8 @@ const SUSPICION_DECAY := 2.0    # seconds to drain it when he can't see the Runn
 const HEAR_RANGE := 12.0
 const CATCH_DIST := 1.3
 const LOOK_TIME := 2.5
+const PULL_DIST := 1.7          # how close he gets to a hiding box before he pulls the Runner out
+const PULL_TIME := 0.8          # seconds he spends pulling the Runner out of the box
 
 var authority := true
 var building: Node = null
@@ -35,6 +37,8 @@ var last_known := Vector3.ZERO
 var target_yaw := 0.0
 var net_pos := Vector3.ZERO
 var net_yaw := 0.0
+var arrest_pos := Vector3.ZERO  # the box he saw the Runner hide in
+var arrest_timer := 0.0
 var _send_timer := 0.0
 
 func setup(b: Node, m: Array, doors: Dictionary, wps: Array, is_auth: bool) -> void:
@@ -78,12 +82,17 @@ func set_net_state(pos: Vector3, yaw: float) -> void:
 
 # ---------- called from the building ----------
 func hear(pos: Vector3) -> void:
-	if not authority or state == State.CHASE:
+	if not authority or state == State.ARREST:
+		return
+	if state == State.CHASE and not building.runner_hidden:
 		return
 	if global_position.distance_to(pos) > HEAR_RANGE:
 		return
 	building.add_alarm(1)
-	investigate(pos)
+	if building.runner_hidden:
+		arrest(building.nearest_box_pos(pos))   # the noise came from inside a box: he knows where
+	else:
+		investigate(pos)
 
 func investigate(pos: Vector3) -> void:
 	pause_timer = 0.0
@@ -92,8 +101,22 @@ func investigate(pos: Vector3) -> void:
 	look_timer = 3.0
 
 func rush(pos: Vector3) -> void:
-	if authority and state != State.CHASE:
+	if authority and state != State.CHASE and state != State.ARREST:
 		investigate(pos)
+
+# can he see the Runner right now, even if the Runner is in a box? (used the moment the Runner hides)
+func sees_runner_now() -> bool:
+	return _visibility(building.runner_pos, building.runner_light, true) > 0.0
+
+# he knows the Runner is in this box: go there, pull him out, and catch him
+func arrest(box_pos: Vector3) -> void:
+	if not authority or state == State.ARREST:
+		return
+	state = State.ARREST
+	arrest_pos = box_pos
+	arrest_timer = 0.0
+	pause_timer = 0.0
+	path = _bfs(_cell_of(global_position), _cell_of(box_pos))
 
 # ---------- update ----------
 func _process(delta: float) -> void:
@@ -162,10 +185,36 @@ func _physics_process(delta: float) -> void:
 				repath_timer = 0.4
 				path = _bfs(_cell_of(global_position), _cell_of(last_known))
 			_follow_path(delta, SPEED_CHASE * speed_mult)
-			if global_position.distance_to(rp) < CATCH_DIST:
+			if not building.runner_hidden and global_position.distance_to(rp) < CATCH_DIST:
 				building.on_runner_caught()
 			elif lost_time > 4.0:
 				investigate(last_known)
+		State.ARREST:
+			if not building.runner_hidden:
+				# he climbed out before the guard got there
+				if vis > 0.0:
+					_start_chase()
+				else:
+					investigate(rp)
+			else:
+				var flat := arrest_pos - global_position
+				flat.y = 0.0
+				var d := flat.length()
+				if d > PULL_DIST:
+					if not path.is_empty():
+						_follow_path(delta, SPEED_CHASE * speed_mult)
+					elif d < 3.5:
+						# last bit: step straight up to the box
+						global_position += flat / d * minf(SPEED_CHASE * speed_mult * delta, d)
+						target_yaw = atan2(-flat.x, -flat.z)
+					else:
+						investigate(arrest_pos)   # can't get there
+				else:
+					# at the box: pull him out
+					target_yaw = atan2(-flat.x, -flat.z)
+					arrest_timer += delta
+					if arrest_timer >= PULL_TIME:
+						building.on_runner_caught()
 
 func _speed_mult() -> float:
 	return FAST_MULT if building.alarm_maxed() else 1.0
@@ -184,7 +233,9 @@ func _set_patrol_path() -> void:
 
 # ---------- seeing ----------
 # 0 = he can't see the Runner, otherwise 0..1: the closer the Runner, the bigger the number
-func _visibility(runner_pos: Vector3, light_on: bool) -> float:
+func _visibility(runner_pos: Vector3, light_on: bool, ignore_hidden := false) -> float:
+	if building.runner_hidden and not ignore_hidden:
+		return 0.0   # hiding in a box
 	var eye := global_position + Vector3(0, 1.6, 0)
 	var target := runner_pos + Vector3(0, 1.2, 0)
 	var to := target - eye
@@ -241,6 +292,8 @@ func _cell_pos(c: Vector2i) -> Vector3:
 	return Vector3((c.x + 0.5) * CELL, 0.0, (c.y + 0.5) * CELL)
 
 func _walkable(c: Vector2i) -> bool:
+	if building != null and building.blocked_cells.has(c):
+		return false   # a hiding box stands there
 	if c.y < 0 or c.y >= map.size():
 		return false
 	var row: String = map[c.y]
@@ -249,6 +302,18 @@ func _walkable(c: Vector2i) -> bool:
 	return row[c.x] != "#"
 
 func _bfs(start: Vector2i, goal: Vector2i) -> Array:
+	if building != null and building.blocked_cells.has(goal):
+		# the goal is inside a box: walk up to the box instead (the free neighbour nearest to him)
+		var best := goal
+		var best_d := 1 << 30
+		for d in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
+			var n: Vector2i = goal + d
+			if _walkable(n):
+				var dist := absi(n.x - start.x) + absi(n.y - start.y)
+				if dist < best_d:
+					best_d = dist
+					best = n
+		goal = best
 	if start == goal:
 		return []
 	var prev := {}
