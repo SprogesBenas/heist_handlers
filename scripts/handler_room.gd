@@ -29,6 +29,17 @@ const WALK_SPEED := 2.2
 const LOOK_SENS := 0.0025
 const SIT_LIMIT := PI / 2.0                # 90 degrees to each side while seated
 
+# your own models; their scales were never set in Blender, so they are fitted here
+const BED_SCALE := 0.95     # bed.glb is 2.0 x 1.04 m, this makes it a normal single bed (1.9 m long)
+const MIC_SCALE := 0.22     # pc_mic.glb is 0.88 tall, this makes the desk mic 19 cm tall
+const MIC_FOOT := 0.0555    # the lowest point of pc_mic.glb (its legs), so it stands on the desk and doesn't float
+const CLOCK_SCALE := 0.26   # pc_clock.glb is 1.0 wide, this makes the clock 26 cm wide
+const CLOCK_ROLES := ["Navigator"]   # who has the countdown clock on the desk. Add "Eyes", "Locksmith" or "Hacker" to give it to them too.
+const CLOCK_FACE_X := 0.2040   # where the clock's black display is, in the clock model's own units
+const CLOCK_ON := Color(1.0, 0.08, 0.04)
+const CLOCK_OFF := Color(0.14, 0.02, 0.02)    # the faint unlit segments of a digital clock
+const SEGMENTS := {0: "abcdef", 1: "bc", 2: "abdeg", 3: "abcdg", 4: "bcfg", 5: "acdfg", 6: "acdefg", 7: "abc", 8: "abcdefg", 9: "abcdfg"}
+
 const WALL_COLORS := {
 	"Navigator": Color(0.45, 0.52, 0.62),
 	"Eyes": Color(0.45, 0.60, 0.50),
@@ -55,8 +66,15 @@ var door_body: StaticBody3D
 var door_pivot: Node3D
 var lights: Array = []                     # for the power-out event later
 var ceiling_mat := StandardMaterial3D.new()
+var my_role := ""
+var clock_digits: Array = []               # 4 digits, each: {"a": MeshInstance3D, "b": ...}
+var clock_colon: Array = []
+var clock_on_mat := StandardMaterial3D.new()
+var clock_off_mat := StandardMaterial3D.new()
+var clock_shown := -1                      # the second count the clock shows now
 
 func setup(role: String) -> void:
+	my_role = role
 	left_vp.size = LEFT_SIZE
 	right_vp.size = RIGHT_SIZE
 	left_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
@@ -131,11 +149,9 @@ func _build_room(wall: Color) -> void:
 	_box(self, Vector3(0.1, 0.6, 0.9), Vector3(-4.05, 2.4, 0.45), wall)
 
 	_box(self, Vector3(2.0, 0.02, 1.4), Vector3(-0.8, 0.01, 0.4), Color(0.45, 0.2, 0.2))       # rug
-	# bed against the back wall
-	_box(self, Vector3(1.9, 0.4, 0.95), Vector3(-2.8, 0.2, -1.25), Color(0.3, 0.2, 0.12))
-	_box(self, Vector3(1.85, 0.15, 0.9), Vector3(-2.8, 0.47, -1.25), Color(0.25, 0.35, 0.6))
-	_box(self, Vector3(0.3, 0.1, 0.5), Vector3(-3.55, 0.6, -1.25), Color(0.9, 0.9, 0.9))
-	_solid(self, Vector3(1.9, 0.55, 0.95), Vector3(-2.8, 0.275, -1.25))
+	# bed against the back wall (your bed.glb: the pillow end is on the west side)
+	_prop(self, "bed", Vector3(-2.8, 0.0, -1.25), Vector3.ONE * BED_SCALE, 0.0)
+	_solid(self, Vector3(1.9, 0.55, 1.0), Vector3(-2.8, 0.275, -1.25))
 	# fuse box on the back wall
 	_box(self, Vector3(0.4, 0.5, 0.15), Vector3(-0.9, 1.5, -1.67), Color(0.35, 0.37, 0.4))
 	var fuse_label := Label3D.new()
@@ -217,6 +233,13 @@ func _build_desk() -> void:
 	_prop(asm, "pc_keyboard", Vector3(0.216, DESK_TOP, -0.065), Vector3.ONE * 0.318, 0.0)
 	_prop(asm, "pc_mouse", Vector3(0.20, DESK_TOP, -0.41), Vector3.ONE * 0.38, 180.0)
 	_prop(asm, "table_lamp", Vector3(-0.30, DESK_TOP + 0.003, 0.55), Vector3.ONE * 0.25, 0.0)
+	# the microphone: on the desk to the left of the keyboard, its head turned a bit towards the chair
+	_prop(asm, "pc_mic", Vector3(0.02, DESK_TOP - MIC_FOOT * MIC_SCALE, 0.38), Vector3.ONE * MIC_SCALE, 135.0)
+	# the countdown clock: front right corner of the desk, display turned a bit towards the chair
+	if CLOCK_ROLES.has(my_role):
+		var clock := _prop(asm, "pc_clock", Vector3(0.20, DESK_TOP, -0.72), Vector3.ONE * CLOCK_SCALE, -45.0)
+		if clock != null:
+			_build_clock_digits(clock)
 	# the main monitor is flat, straight in front of the chair; the second one is angled towards him
 	quads[Mode.MAIN] = _monitor(asm, Vector3(-0.25, DESK_TOP, -0.05), 0.0, left_vp)
 	quads[Mode.SIDE] = _monitor(asm, Vector3(-0.22, DESK_TOP, -0.70), -30.0, right_vp)
@@ -233,6 +256,65 @@ func _build_desk() -> void:
 	# solid furniture (room coordinates): the desk and the chair
 	_solid(self, Vector3(1.8, 0.75, 0.85), Vector3(1.0, 0.375, -1.2))
 	chair_body = _solid(self, Vector3(0.55, 0.95, 0.55), Vector3(0.85, 0.475, -0.80))
+
+# ---------- the clock: red seven-segment digits drawn on the black display of pc_clock.glb ----------
+# The display faces +X in the model, so the digits are boxes laid out along z (screen-right is -z).
+func _build_clock_digits(clock: Node3D) -> void:
+	clock_on_mat.albedo_color = CLOCK_ON
+	clock_on_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED   # glows even when the lights go out
+	clock_off_mat.albedo_color = CLOCK_OFF
+	clock_off_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	var t := 0.022            # segment thickness
+	var w := 0.09             # digit width
+	var h := 0.17             # digit height
+	var cy := 0.15            # the display's centre height
+	var h_mesh := BoxMesh.new()
+	h_mesh.size = Vector3(0.004, t, w - 0.014)
+	var v_mesh := BoxMesh.new()
+	v_mesh.size = Vector3(0.004, h / 2.0 - 0.016, t)
+	var dot_mesh := BoxMesh.new()
+	dot_mesh.size = Vector3(0.004, 0.026, 0.026)
+	# [letter, mesh, screen-x, y]
+	var parts := [
+		["a", h_mesh, 0.0, h / 2.0 - t / 2.0], ["g", h_mesh, 0.0, 0.0], ["d", h_mesh, 0.0, -h / 2.0 + t / 2.0],
+		["f", v_mesh, -(w / 2.0 - t / 2.0), h / 4.0], ["b", v_mesh, w / 2.0 - t / 2.0, h / 4.0],
+		["e", v_mesh, -(w / 2.0 - t / 2.0), -h / 4.0], ["c", v_mesh, w / 2.0 - t / 2.0, -h / 4.0],
+	]
+	for cx in [-0.235, -0.125, 0.125, 0.235]:
+		var segs := {}
+		for p in parts:
+			var mi := MeshInstance3D.new()
+			mi.mesh = p[1]
+			mi.material_override = clock_off_mat
+			mi.position = Vector3(CLOCK_FACE_X, cy + p[3], -(cx + p[2]))
+			clock.add_child(mi)
+			segs[p[0]] = mi
+		clock_digits.append(segs)
+	for dy in [0.045, -0.045]:
+		var dot := MeshInstance3D.new()
+		dot.mesh = dot_mesh
+		dot.material_override = clock_off_mat
+		dot.position = Vector3(CLOCK_FACE_X, cy + dy, 0.0)
+		clock.add_child(dot)
+		clock_colon.append(dot)
+	clock_shown = -1
+	set_time_left(900.0)
+
+# shows the time left as MM:SS (the colon blinks every second)
+func set_time_left(seconds: float) -> void:
+	if clock_digits.is_empty():
+		return
+	var secs := clampi(ceili(seconds), 0, 5999)
+	if secs == clock_shown:
+		return
+	clock_shown = secs
+	var digits := [secs / 600, (secs / 60) % 10, (secs % 60) / 10, secs % 10]
+	for i in 4:
+		var lit: String = SEGMENTS[digits[i]]
+		for letter in clock_digits[i].keys():
+			clock_digits[i][letter].material_override = clock_on_mat if lit.contains(letter) else clock_off_mat
+	for dot in clock_colon:
+		dot.material_override = clock_on_mat if secs % 2 == 0 else clock_off_mat
 
 func _monitor(parent: Node3D, pos: Vector3, yaw_deg: float, vp: SubViewport) -> MeshInstance3D:
 	var node: Node3D = _prop(parent, "monitor", pos, Vector3.ONE * MONITOR_SCALE, yaw_deg)

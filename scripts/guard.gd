@@ -3,10 +3,15 @@ extends Node3D
 enum State { PATROL, INVESTIGATE, CHASE, ARREST }
 
 const CELL := 2.0
-const SPEED_PATROL := 1.8
-const SPEED_INVESTIGATE := 2.6
-const SPEED_CHASE := 3.4
-const FAST_MULT := 1.5          # all his speeds are multiplied by this while the alarm is at its maximum
+const PlayerScript := preload("res://scripts/player.gd")
+# His speeds are fractions of the Runner's walking speed (sprinting is faster than all of them):
+const WANDER_FACTOR := 0.5       # patrolling: just strolling around
+const INVESTIGATE_FACTOR := 1.0  # going to check a noise or a camera alert: the Runner's walking speed
+const CHASE_FACTOR := 1.1        # he saw the Runner himself (chasing / arresting): a bit faster than walking
+const ALARM_MAXED_MULT := 1.3    # all of his speeds are multiplied by this while the alarm is at its maximum
+# checking a room: he steps in past the door (the first cell inside plus this many more = about 4 m), looks around once, and comes back out
+const PEEK_DEPTH := 1
+const PEEK_LOOK_TIME := 1.6
 const VIEW_RANGE := 20.0        # lights on
 const VIEW_RANGE_LIGHT := 16.0  # blackout, Runner's flashlight on
 const VIEW_RANGE_DARK := 4.0    # blackout, flashlight off
@@ -14,12 +19,15 @@ const NEAR_DIST := 3.0          # closer than this his suspicion fills at the fu
 const SEE_TIME := 1.0           # seconds to fill his hidden suspicion meter at the full rate
 const SUSPICION_DECAY := 2.0    # seconds to drain it when he can't see the Runner
 const HEAR_RANGE := 12.0
+const SPRINT_HEAR_RANGE := 8.0  # he hears the Runner sprinting this close (through walls too, like the voice)
+const SPRINT_REPATH := 0.5      # while he hears sprinting he re-aims at the noise this often
 const CATCH_DIST := 1.3
 const LOOK_TIME := 2.5
 const PULL_DIST := 1.7          # how close he gets to a hiding box before he pulls the Runner out
 const PULL_TIME := 0.8          # seconds he spends pulling the Runner out of the box
 
 var authority := true
+var guard_id := 0               # which guard this is (his number in the level's GUARD_ROUTES)
 var building: Node = null
 var map: Array = []
 var door_cells: Dictionary = {}
@@ -39,10 +47,16 @@ var net_pos := Vector3.ZERO
 var net_yaw := 0.0
 var arrest_pos := Vector3.ZERO  # the box he saw the Runner hide in
 var arrest_timer := 0.0
+var heard_sprint := false       # already alarmed by this sprint?
+var room_of := {}               # cell -> room number, for every cell inside a room (the side of a door the level calls the room)
+var peek_room := -1             # the room he is on his way to peek into (-1 = none)
+var peek_base_yaw := 0.0
+var sprint_timer := 0.0
 var _send_timer := 0.0
 
-func setup(b: Node, m: Array, doors: Dictionary, wps: Array, is_auth: bool) -> void:
+func setup(b: Node, m: Array, doors: Dictionary, wps: Array, is_auth: bool, id := 0) -> void:
 	building = b
+	guard_id = id
 	map = m
 	door_cells = doors
 	waypoints = wps
@@ -72,6 +86,7 @@ func setup(b: Node, m: Array, doors: Dictionary, wps: Array, is_auth: bool) -> v
 	position = _cell_pos(waypoints[0])
 	net_pos = position
 	prev_cell = _cell_of(position)
+	_find_rooms()
 	if authority:
 		wp_index = 0
 		_set_patrol_path()
@@ -81,18 +96,23 @@ func set_net_state(pos: Vector3, yaw: float) -> void:
 	net_yaw = yaw
 
 # ---------- called from the building ----------
-func hear(pos: Vector3) -> void:
+# returns true if he heard it (the building adds the alarm point once, however many guards heard)
+func hear(pos: Vector3) -> bool:
 	if not authority or state == State.ARREST:
-		return
+		return false
 	if state == State.CHASE and not building.runner_hidden:
-		return
+		return false
 	if global_position.distance_to(pos) > HEAR_RANGE:
-		return
-	building.add_alarm(1)
+		return false
 	if building.runner_hidden:
 		arrest(building.nearest_box_pos(pos))   # the noise came from inside a box: he knows where
 	else:
 		investigate(pos)
+	return true
+
+# is he busy with the Runner already (chasing or arresting)?
+func is_busy() -> bool:
+	return state == State.CHASE or state == State.ARREST
 
 func investigate(pos: Vector3) -> void:
 	pause_timer = 0.0
@@ -125,7 +145,7 @@ func _process(delta: float) -> void:
 		_send_timer += delta
 		if _send_timer >= 1.0 / 15.0:
 			_send_timer = 0.0
-			Net.send_guard(global_position, rotation.y)
+			Net.send_guard(guard_id, global_position, rotation.y)
 	else:
 		var t := clampf(delta * 15.0, 0.0, 1.0)
 		global_position = global_position.lerp(net_pos, t)
@@ -155,24 +175,35 @@ func _physics_process(delta: float) -> void:
 		suspicion = maxf(suspicion - delta / SUSPICION_DECAY, 0.0)
 		lost_time += delta
 
-	var speed_mult := _speed_mult()
+	_listen_for_sprint(delta, rp)
+
+	var speed := _speed()
 	match state:
 		State.PATROL:
 			if suspicion >= 1.0:
 				_start_chase()
 			elif pause_timer > 0.0:
-				# at a waypoint: look around (this is how he "checks the room")
 				pause_timer -= delta
-				target_yaw += delta * 1.5
+				if peek_room >= 0:
+					# a quick look around inside the room: left, right, once
+					var progress := 1.0 - pause_timer / PEEK_LOOK_TIME
+					target_yaw = peek_base_yaw + sin(progress * TAU) * 1.2
+				else:
+					target_yaw += delta * 1.5   # at a hallway waypoint: look around
 				if pause_timer <= 0.0:
+					peek_room = -1
 					_next_waypoint()
-			elif _follow_path(delta, SPEED_PATROL * speed_mult):
-				pause_timer = LOOK_TIME
+			elif _follow_path(delta, speed):
+				if peek_room >= 0:
+					pause_timer = PEEK_LOOK_TIME
+					peek_base_yaw = target_yaw
+				else:
+					pause_timer = LOOK_TIME
 		State.INVESTIGATE:
 			if suspicion >= 1.0:
 				_start_chase()
 			elif not path.is_empty():
-				_follow_path(delta, SPEED_INVESTIGATE * speed_mult)
+				_follow_path(delta, speed)
 			else:
 				look_timer -= delta
 				target_yaw += delta * 1.5
@@ -180,11 +211,17 @@ func _physics_process(delta: float) -> void:
 					state = State.PATROL
 					_set_patrol_path()
 		State.CHASE:
-			repath_timer -= delta
-			if repath_timer <= 0.0:
-				repath_timer = 0.4
-				path = _bfs(_cell_of(global_position), _cell_of(last_known))
-			_follow_path(delta, SPEED_CHASE * speed_mult)
+			if _clear_line(global_position, last_known):
+				# straight at him (or at the spot he was last seen)
+				path.clear()
+				_walk_straight(delta, last_known, speed)
+			else:
+				# no straight way: go around the corners
+				repath_timer -= delta
+				if repath_timer <= 0.0:
+					repath_timer = 0.25
+					path = _bfs(_cell_of(global_position), _cell_of(last_known))
+				_follow_path(delta, speed)
 			if not building.runner_hidden and global_position.distance_to(rp) < CATCH_DIST:
 				building.on_runner_caught()
 			elif lost_time > 4.0:
@@ -202,10 +239,10 @@ func _physics_process(delta: float) -> void:
 				var d := flat.length()
 				if d > PULL_DIST:
 					if not path.is_empty():
-						_follow_path(delta, SPEED_CHASE * speed_mult)
+						_follow_path(delta, speed)
 					elif d < 3.5:
 						# last bit: step straight up to the box
-						global_position += flat / d * minf(SPEED_CHASE * speed_mult * delta, d)
+						global_position += flat / d * minf(speed * delta, d)
 						target_yaw = atan2(-flat.x, -flat.z)
 					else:
 						investigate(arrest_pos)   # can't get there
@@ -216,20 +253,98 @@ func _physics_process(delta: float) -> void:
 					if arrest_timer >= PULL_TIME:
 						building.on_runner_caught()
 
-func _speed_mult() -> float:
-	return FAST_MULT if building.alarm_maxed() else 1.0
+func _speed() -> float:
+	var f := WANDER_FACTOR
+	match state:
+		State.INVESTIGATE:
+			f = INVESTIGATE_FACTOR
+		State.CHASE, State.ARREST:
+			f = CHASE_FACTOR
+	if building.alarm_maxed():
+		f *= ALARM_MAXED_MULT
+	return PlayerScript.SPEED * f
+
+# he hears the Runner sprinting close by: the first time per sprint it adds an alarm point, and he goes to the noise
+func _listen_for_sprint(delta: float, rp: Vector3) -> void:
+	if not building.runner_sprinting or building.runner_hidden:
+		heard_sprint = false
+		return
+	if state == State.CHASE or state == State.ARREST:
+		return
+	if global_position.distance_to(rp) > SPRINT_HEAR_RANGE:
+		return
+	sprint_timer -= delta
+	if not heard_sprint:
+		heard_sprint = true
+		sprint_timer = 0.0
+		if not building.sprint_alarmed:   # one alarm point per sprint, however many guards hear it
+			building.sprint_alarmed = true
+			building.add_alarm(1)
+	if sprint_timer <= 0.0:
+		sprint_timer = SPRINT_REPATH
+		investigate(rp)
 
 func _start_chase() -> void:
 	building.add_alarm(2)
 	state = State.CHASE
 	repath_timer = 0.0
+	building.alert_guards(self)   # the other guards come to help
 
 func _next_waypoint() -> void:
 	wp_index = (wp_index + 1) % waypoints.size()
 	_set_patrol_path()
 
+# The patrol follows the hallways. A waypoint inside a room only makes him step a couple of cells past the door,
+# look around once and turn back out (see PEEK_DEPTH).
 func _set_patrol_path() -> void:
-	path = _bfs(_cell_of(global_position), waypoints[wp_index])
+	var start := _cell_of(global_position)
+	peek_room = -1
+	for attempt in waypoints.size():
+		var wp: Vector2i = waypoints[wp_index]
+		var room: int = room_of.get(wp, -1)
+		if room >= 0 and room_of.get(start, -1) == room:
+			wp_index = (wp_index + 1) % waypoints.size()   # he is already in that room: on to the next one
+			continue
+		path = _bfs(start, wp)
+		if room >= 0:
+			for i in path.size():
+				if room_of.get(path[i], -1) == room:
+					path = path.slice(0, mini(i + PEEK_DEPTH, path.size() - 1) + 1)
+					peek_room = room
+					break
+		return
+	path = []
+
+# which cells are inside rooms: the side of each door that the level says the room is on (the door's room_dir)
+func _find_rooms() -> void:
+	room_of.clear()
+	var floor_cells := 0
+	for row in map:
+		for ch in row:
+			if ch != "#":
+				floor_cells += 1
+	var next_room := 0
+	for dc in door_cells:
+		var d = door_cells[dc]
+		var side := Vector2i(signi(int(round(d.room_dir.x))), signi(int(round(d.room_dir.z))))
+		var first: Vector2i = dc + side
+		if room_of.has(first) or not _walkable(first) or door_cells.has(first):
+			continue
+		var region := {first: true}
+		var stack := [first]
+		while not stack.is_empty():
+			var c: Vector2i = stack.pop_back()
+			for n in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
+				var nc: Vector2i = c + n
+				if region.has(nc) or door_cells.has(nc) or not _walkable(nc):
+					continue
+				region[nc] = true
+				stack.append(nc)
+		if region.size() > floor_cells * 0.35:
+			continue   # that "room" is most of the building: it is really a hall, don't treat it as a room
+		for c in region:
+			room_of[c] = next_room
+		next_room += 1
 
 # ---------- seeing ----------
 # 0 = he can't see the Runner, otherwise 0..1: the closer the Runner, the bigger the number
@@ -257,6 +372,36 @@ func _visibility(runner_pos: Vector3, light_on: bool, ignore_hidden := false) ->
 	return clampf((view_range - dist) / (view_range - NEAR_DIST), 0.0, 1.0)
 
 # ---------- moving ----------
+# is the straight line from a to b free? Checked along the centre and 0.4 m to each side, so he doesn't clip corners.
+# Walls, hiding boxes and closed doors count as in the way (the path following opens doors).
+func _clear_line(a: Vector3, b: Vector3) -> bool:
+	var flat := b - a
+	flat.y = 0.0
+	var dist := flat.length()
+	if dist < 0.01:
+		return true
+	var dir := flat / dist
+	var side := Vector3(-dir.z, 0.0, dir.x) * 0.4
+	for off in [Vector3.ZERO, side, -side]:
+		var steps := int(dist / 0.4) + 1
+		for k in range(steps + 1):
+			var p: Vector3 = a + off + dir * minf(float(k) * 0.4, dist)
+			var c := _cell_of(p)
+			if not _walkable(c):
+				return false
+			if door_cells.has(c) and not door_cells[c].is_open:
+				return false
+	return true
+
+func _walk_straight(delta: float, target: Vector3, speed: float) -> void:
+	var to := target - global_position
+	to.y = 0.0
+	var dist := to.length()
+	if dist < 0.05:
+		return
+	global_position += to / dist * minf(speed * delta, dist)
+	target_yaw = atan2(-to.x, -to.z)
+
 func _follow_path(delta: float, speed: float) -> bool:
 	if path.is_empty():
 		return true

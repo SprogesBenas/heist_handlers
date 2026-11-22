@@ -20,7 +20,7 @@ signal steam_error(message: String)
 signal runner_state(pos: Vector3, yaw: float, pitch: float, light: bool)
 signal door_state(id: int, open: bool, side: float)
 signal event_received(kind: String, value: float)
-signal guard_state(pos: Vector3, yaw: float)
+signal guard_state(id: int, pos: Vector3, yaw: float)
 
 var players: Dictionary = {}  # peer_id -> name
 var roles: Dictionary = {}    # peer_id -> role
@@ -174,9 +174,9 @@ func send_event(kind: String, value: float) -> void:
 	if is_online():
 		_event.rpc(kind, value)
 
-func send_guard(pos: Vector3, yaw: float) -> void:
+func send_guard(id: int, pos: Vector3, yaw: float) -> void:
 	if is_online() and multiplayer.is_server():
-		_guard_state.rpc(pos, yaw)
+		_guard_state.rpc(id, pos, yaw)
 
 func _clean_name(n: String) -> String:
 	var s := n.strip_edges().substr(0, 20)
@@ -253,5 +253,5 @@ func _event(kind: String, value: float) -> void:
 	event_received.emit(kind, value)
 
 @rpc("authority", "unreliable")
-func _guard_state(pos: Vector3, yaw: float) -> void:
-	guard_state.emit(pos, yaw)
+func _guard_state(id: int, pos: Vector3, yaw: float) -> void:
+	guard_state.emit(id, pos, yaw)

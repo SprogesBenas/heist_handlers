@@ -1,6 +1,11 @@
 extends CharacterBody3D
 
-const SPEED := 4.0
+const SPEED := 4.0              # walking speed (the guard's speed is based on this, see guard.gd)
+const SPRINT_SPEED := 6.5       # hold Shift while moving
+const STAMINA_MAX := 100.0
+const SPRINT_DRAIN := 20.0      # stamina per second while sprinting (full bar = 5 s)
+const STAMINA_REGEN := 20.0     # per second, only while standing still or hiding in a box
+const STAMINA_RESUME := 25.0    # after running out you can't sprint again until you have this much
 const MOUSE_SENS := 0.0025
 const SEND_INTERVAL := 1.0 / 30.0
 
@@ -20,6 +25,10 @@ const HidingBoxScript := preload("res://scripts/hiding_box.gd")
 const HEAD_HEIGHT := 1.6
 var body_mesh: MeshInstance3D
 var hiding_box: Node = null
+var stamina := STAMINA_MAX
+var exhausted := false
+var sprinting := false
+var stamina_bar: ProgressBar
 var hint_label: Label
 var _saved_layer := 0
 var _saved_mask := 0
@@ -60,6 +69,21 @@ func _ready() -> void:
 	hint_label.offset_top = -80.0
 	hint_label.visible = false
 	hint_layer.add_child(hint_label)
+
+	# stamina bar, bottom-left above the microphone meter
+	stamina_bar = ProgressBar.new()
+	stamina_bar.show_percentage = false
+	stamina_bar.min_value = 0.0
+	stamina_bar.max_value = STAMINA_MAX
+	stamina_bar.value = STAMINA_MAX
+	stamina_bar.custom_minimum_size = Vector2(300, 14)
+	stamina_bar.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
+	stamina_bar.offset_left = 20.0
+	stamina_bar.offset_right = 320.0
+	stamina_bar.offset_top = -92.0
+	stamina_bar.offset_bottom = -78.0
+	stamina_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hint_layer.add_child(stamina_bar)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if input_locked:
@@ -153,6 +177,8 @@ func set_hidden_visual(h: bool) -> void:
 func _physics_process(delta: float) -> void:
 	if hiding_box != null:
 		velocity = Vector3.ZERO   # stay put inside the box, but keep sending the state
+		_set_sprinting(false)
+		_regen_stamina(delta)
 		_send_state(delta)
 		return
 	if not is_on_floor():
@@ -166,10 +192,45 @@ func _physics_process(delta: float) -> void:
 		if Input.is_physical_key_pressed(KEY_D): input_dir.x += 1
 
 	var direction := (transform.basis * Vector3(input_dir.x, 0, input_dir.y)).normalized()
-	velocity.x = direction.x * SPEED
-	velocity.z = direction.z * SPEED
+	var moving := input_dir != Vector2.ZERO
+	var want_sprint := moving and not exhausted and stamina > 0.0 and Input.is_physical_key_pressed(KEY_SHIFT)
+	_set_sprinting(want_sprint)
+	var speed := SPEED
+	if sprinting:
+		speed = SPRINT_SPEED
+		stamina = maxf(stamina - SPRINT_DRAIN * delta, 0.0)
+		if stamina <= 0.0:
+			exhausted = true
+	elif not moving:
+		_regen_stamina(delta)
+	if exhausted and stamina >= STAMINA_RESUME:
+		exhausted = false
+	_update_stamina_bar()
+	velocity.x = direction.x * speed
+	velocity.z = direction.z * speed
 	move_and_slide()
 	_send_state(delta)
+
+func _regen_stamina(delta: float) -> void:
+	stamina = minf(stamina + STAMINA_REGEN * delta, STAMINA_MAX)
+	if exhausted and stamina >= STAMINA_RESUME:
+		exhausted = false
+	_update_stamina_bar()
+
+func _update_stamina_bar() -> void:
+	if stamina_bar == null:
+		return
+	stamina_bar.value = stamina
+	stamina_bar.modulate = Color(1.0, 0.4, 0.3) if exhausted else Color(0.5, 1.0, 0.6)
+
+# tell the building (and through it the guard and everybody else) when he starts / stops running
+func _set_sprinting(s: bool) -> void:
+	if s == sprinting:
+		return
+	sprinting = s
+	var b := get_parent()
+	if b != null and b.has_method("set_runner_sprinting"):
+		b.set_runner_sprinting(s)
 
 func _send_state(delta: float) -> void:
 	if Net.is_online():

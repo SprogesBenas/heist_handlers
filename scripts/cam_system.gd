@@ -12,7 +12,13 @@ const SPOT_TIME := 5.0       # seconds to spot the Runner at the full rate
 const SPOT_LOCK := 8.0
 const FREEZE_TIME := 8.0
 const RECHARGE_TIME := 15.0
-const SWAP_TIME := 60.0      # a swapped camera slowly fills; full = tampering alarm
+const SWAP_TIME := 50.0      # a swapped camera slowly fills; full = tampering alarm
+const SWAP_COOLDOWN := 3.0   # after turning a swap off, this long before ANY camera can be swapped again
+const SUSPICION_HOLD := 3.0  # when the bar stops rising it stays put this long...
+const SUSPICION_DRAIN := 6.0 # ...and then takes this many seconds to drain from full
+const AIM_STEP := 2.0        # one arrow press turns a camera this many degrees
+const AIM_MAX_STEPS := 5     # at most this many steps each way (5 x 2 = 10 degrees). Keep this at 10 or less.
+const AIM_SPEED := 25.0      # how fast the camera really turns, degrees per second
 
 var building: Node = null
 var authority := true
@@ -25,6 +31,14 @@ var mode: Array = []
 var mode_t: Array = []
 var frozen_empty: Array = []
 var sees_now: Array = []
+var hold_t: Array = []      # while > 0 the bar is held still before it drains
+var base_yaw: Array = []    # the direction each camera was built to face (radians)
+var base_pitch: Array = []
+var aim_pan: Array = []     # wanted turn in steps: + is right, - is left
+var aim_tilt: Array = []    # wanted tilt in steps: + is up, - is down
+var cur_pan: Array = []     # the turn the camera really has right now, in degrees
+var cur_tilt: Array = []
+var swap_cd := 0.0          # the one swap cooldown for all cameras (kept on every player's copy, so Eyes can show it)
 
 func setup(b: Node, cells: Dictionary, facing: Array, is_auth: bool, wall_h: float) -> void:
 	building = b
@@ -51,7 +65,13 @@ func setup(b: Node, cells: Dictionary, facing: Array, is_auth: bool, wall_h: flo
 		var m := Node3D.new()
 		add_child(m)
 		m.position = Vector3((cell.x + 0.5) * CELL, wall_h - 0.4, (cell.y + 0.5) * CELL)
-		m.rotation = Vector3(deg_to_rad(-20.0), atan2(-d.x, -d.z), 0.0)
+		base_pitch.append(deg_to_rad(-20.0))
+		base_yaw.append(atan2(-d.x, -d.z))
+		aim_pan.append(0)
+		aim_tilt.append(0)
+		cur_pan.append(0.0)
+		cur_tilt.append(0.0)
+		m.rotation = Vector3(base_pitch[n - 1], base_yaw[n - 1], 0.0)
 		# visibility layer 2: hidden from the camera tiles so they don't film themselves
 		var body := MeshInstance3D.new()
 		body.mesh = body_mesh
@@ -81,12 +101,62 @@ func setup(b: Node, cells: Dictionary, facing: Array, is_auth: bool, wall_h: flo
 		mode_t.append(0.0)
 		frozen_empty.append(false)
 		sees_now.append(false)
+		hold_t.append(0.0)
 		n += 1
 
 func _process(delta: float) -> void:
+	swap_cd = maxf(0.0, swap_cd - delta)
 	for i in mounts.size():
 		flash_t[i] = maxf(0.0, flash_t[i] - delta)
 		mode_t[i] = maxf(0.0, mode_t[i] - delta)
+		_turn_towards_aim(i, delta)
+
+# the camera really turns slowly towards the aimed direction (runs on every player's copy)
+func _turn_towards_aim(i: int, delta: float) -> void:
+	var want_pan: float = aim_pan[i] * AIM_STEP
+	var want_tilt: float = aim_tilt[i] * AIM_STEP
+	if is_equal_approx(cur_pan[i], want_pan) and is_equal_approx(cur_tilt[i], want_tilt):
+		return
+	cur_pan[i] = move_toward(cur_pan[i], want_pan, AIM_SPEED * delta)
+	cur_tilt[i] = move_toward(cur_tilt[i], want_tilt, AIM_SPEED * delta)
+	# turning right means a smaller yaw angle
+	mounts[i].rotation = Vector3(base_pitch[i] + deg_to_rad(cur_tilt[i]), base_yaw[i] - deg_to_rad(cur_pan[i]), 0.0)
+
+# ---------- aiming (Eyes) ----------
+# dpan and dtilt are -1, 0 or 1 (one step)
+func request_aim(i: int, dpan: int, dtilt: int) -> void:
+	if authority:
+		_handle_aim(i, dpan, dtilt)
+	else:
+		Net.send_event("aimreq", float(i + 1) + float((dpan + 1) * 3 + (dtilt + 1)) / 10.0)
+
+func handle_aim_request(value: float) -> void:
+	if not authority:
+		return
+	var idx := int(value)
+	var code := roundi((value - idx) * 10.0)
+	_handle_aim(idx - 1, code / 3 - 1, code % 3 - 1)
+
+func _handle_aim(i: int, dpan: int, dtilt: int) -> void:
+	if i < 0 or i >= mounts.size() or building.won:
+		return
+	var p := clampi(aim_pan[i] + dpan, -AIM_MAX_STEPS, AIM_MAX_STEPS)
+	var t := clampi(aim_tilt[i] + dtilt, -AIM_MAX_STEPS, AIM_MAX_STEPS)
+	if p == aim_pan[i] and t == aim_tilt[i]:
+		return
+	aim_pan[i] = p
+	aim_tilt[i] = t
+	Net.send_event("aim", float(i + 1) + float((p + 10) * 21 + (t + 10)) / 441.0)
+
+func apply_aim(value: float) -> void:
+	if authority:
+		return
+	var idx := int(value)
+	var code := roundi((value - idx) * 441.0)
+	if idx < 1 or idx > mounts.size():
+		return
+	aim_pan[idx - 1] = code / 21 - 10
+	aim_tilt[idx - 1] = code % 21 - 10
 
 func _physics_process(delta: float) -> void:
 	if not authority or building == null or building.won:
@@ -105,6 +175,7 @@ func _physics_process(delta: float) -> void:
 
 		if mode[i] == Mode.SWAPPED:
 			suspicion[i] = minf(suspicion[i] + delta / SWAP_TIME, 1.0)
+			hold_t[i] = SUSPICION_HOLD   # it was rising, so it will hold when the swap ends
 			if suspicion[i] >= 1.0:
 				_tampering(i)
 		elif mode[i] == Mode.FROZEN and frozen_empty[i]:
@@ -116,8 +187,11 @@ func _physics_process(delta: float) -> void:
 func _live_suspicion(i: int, vis: float, delta: float, alarm_mult: float, rp: Vector3) -> void:
 	if spot_lock[i] <= 0.0 and vis > 0.0:
 		suspicion[i] = minf(suspicion[i] + delta / SPOT_TIME * vis * alarm_mult, 1.0)
+		hold_t[i] = SUSPICION_HOLD
+	elif hold_t[i] > 0.0:
+		hold_t[i] -= delta   # it stopped rising: the bar stays where it is for a moment
 	else:
-		suspicion[i] = maxf(suspicion[i] - delta / 3.0, 0.0)
+		suspicion[i] = maxf(suspicion[i] - delta / SUSPICION_DRAIN, 0.0)
 	if suspicion[i] >= 1.0:
 		_spotted(i, rp)
 
@@ -159,21 +233,21 @@ func camera_seeing_runner() -> int:
 
 func _spotted(i: int, rp: Vector3) -> void:
 	suspicion[i] = 0.0
+	hold_t[i] = 0.0
 	spot_lock[i] = SPOT_LOCK
 	flash_t[i] = 2.0
 	_sync(i)
 	building.add_alarm(2)
-	if building.guard != null:
-		building.guard.rush(rp)
+	building.rush_nearest(rp)   # the nearest guard goes to check
 	Net.send_event("spotted", float(i + 1))
 
 func _tampering(i: int) -> void:
 	suspicion[i] = 0.0
+	hold_t[i] = 0.0
 	flash_t[i] = 2.0
 	building.add_alarm(2)
-	if building.guard != null:
-		var p: Vector3 = mounts[i].global_position
-		building.guard.rush(Vector3(p.x, 0.0, p.z))
+	var p: Vector3 = mounts[i].global_position
+	building.rush_nearest(Vector3(p.x, 0.0, p.z))
 	_change_mode(i, Mode.RECHARGE, RECHARGE_TIME)
 	Net.send_event("spotted", float(i + 1))
 
@@ -197,11 +271,16 @@ func _handle_request(i: int, code: int) -> void:
 		_change_mode(i, Mode.FROZEN, FREEZE_TIME)
 	elif code == 2:
 		if mode[i] == Mode.LIVE:
-			_change_mode(i, Mode.SWAPPED, 0.0)
+			# only one camera can be swapped at a time, and not right after a swap was switched off
+			if swap_cd <= 0.0 and not mode.has(Mode.SWAPPED):
+				_change_mode(i, Mode.SWAPPED, 0.0)
 		elif mode[i] == Mode.SWAPPED:
 			_change_mode(i, Mode.LIVE, 0.0)
 
 func _change_mode(i: int, m: int, t: float) -> void:
+	if mode[i] == Mode.SWAPPED and m == Mode.LIVE:
+		swap_cd = SWAP_COOLDOWN
+		hold_t[i] = SUSPICION_HOLD
 	mode[i] = m
 	mode_t[i] = t
 	if m == Mode.FROZEN:
@@ -222,6 +301,8 @@ func apply_state(value: float) -> void:
 		t = FREEZE_TIME
 	elif m == Mode.RECHARGE:
 		t = RECHARGE_TIME
+	if mode[idx - 1] == Mode.SWAPPED and m == Mode.LIVE:
+		swap_cd = SWAP_COOLDOWN
 	mode[idx - 1] = m
 	mode_t[idx - 1] = t
 	mode_changed.emit(idx - 1, m)

@@ -4,10 +4,23 @@ var map: Array = []
 var rot := 0
 var mirror := false
 var goal := Vector2i(-1, -1)
-var time_left := -1.0
 var cols := 0
 var rows := 0
 var pipes: Array = []
+var cams: Dictionary = {}      # camera number -> cell
+var cam_facing: Array = []     # "N" / "E" / "S" / "W" for camera 1, 2, 3...
+
+# ---- the Navigator's own drawings on the plan (only on his screen) ----
+const BAR_H := 58.0            # the tool bar along the top
+const ERASE_RADIUS := 14.0
+const PALETTE := [Color(1.0, 0.3, 0.3), Color(1.0, 0.62, 0.15), Color(1.0, 0.92, 0.25), Color(0.35, 1.0, 0.45), Color(0.3, 0.9, 1.0), Color(1.0, 0.45, 0.9)]
+const WIDTHS := [3.0, 7.0]
+var strokes: Array = []        # each: {"color": Color, "width": float, "points": PackedVector2Array}
+var pen_color := 0
+var pen_width := 0
+var eraser_on := false         # the Eraser button (the right mouse button always erases)
+var action := ""               # "draw" or "erase" while a mouse button is held
+var hover := Vector2(-100, -100)
 
 func setup(m: Array, rotation_steps: int, mirrored: bool, goal_cell: Vector2i) -> void:
 	map = m
@@ -17,6 +30,11 @@ func setup(m: Array, rotation_steps: int, mirrored: bool, goal_cell: Vector2i) -
 	rows = map.size()
 	cols = (map[0] as String).length()
 	_make_pipes()
+
+# the Navigator sees where the numbered cameras are (and which way each one looks)
+func set_cameras(cells: Dictionary, facing: Array) -> void:
+	cams = cells
+	cam_facing = facing
 
 func _process(_delta: float) -> void:
 	queue_redraw()
@@ -122,12 +140,149 @@ func _draw() -> void:
 		draw_line(g + Vector2(-rad, rad) * 0.6, g + Vector2(rad, -rad) * 0.6, line, 3.0)
 		draw_string(ThemeDB.fallback_font, g + Vector2(rad + 6.0, 6.0), "TARGET", HORIZONTAL_ALIGNMENT_LEFT, -1, 18, line)
 
-	# timer (Navigator only)
-	if time_left >= 0.0:
-		var m := int(time_left) / 60
-		var sec := int(time_left) % 60
-		var tcol := Color(1, 0.35, 0.3) if time_left < 30.0 else line
-		draw_string(ThemeDB.fallback_font, Vector2(margin, 40), "TIME LEFT  %02d:%02d" % [m, sec], HORIZONTAL_ALIGNMENT_LEFT, -1, 30, tcol)
+	# the numbered cameras
+	var face_dirs := {"N": Vector2(0, -1), "E": Vector2(1, 0), "S": Vector2(0, 1), "W": Vector2(-1, 0)}
+	for n in cams:
+		var cell: Vector2i = cams[n]
+		var centre := Vector2(cell.x + 0.5, cell.y + 0.5)
+		var p := origin + _tf(centre) * s
+		var r := s * 0.55
+		draw_circle(p, r, Color(0.05, 0.08, 0.12))
+		draw_arc(p, r, 0.0, TAU, 24, line, 2.0)
+		draw_string(ThemeDB.fallback_font, p + Vector2(-r, 7.0), str(n), HORIZONTAL_ALIGNMENT_CENTER, r * 2.0, 20, line)
+		var f: String = cam_facing[n - 1] if n - 1 < cam_facing.size() else "S"
+		if face_dirs.has(f):
+			var d: Vector2 = (_tf(centre + face_dirs[f]) - _tf(centre)).normalized()
+			var side := Vector2(-d.y, d.x)
+			var tip := p + d * (r + s * 0.9)
+			draw_line(p + d * r + side * r * 0.5, tip, line, 2.0)
+			draw_line(p + d * r - side * r * 0.5, tip, line, 2.0)
+
+	_draw_notes()
+
+# ---------- drawing on the plan ----------
+# left mouse: draw (or erase with the Eraser button on)   right mouse: erase   Ctrl+Z: undo last line
+func _tool_rects() -> Dictionary:
+	var r := {}
+	var x := 30.0
+	for i in PALETTE.size():
+		r["color%d" % i] = Rect2(x, 12.0, 34.0, 34.0)
+		x += 42.0
+	x += 14.0
+	r["eraser"] = Rect2(x, 12.0, 90.0, 34.0)
+	x += 98.0
+	r["size"] = Rect2(x, 12.0, 112.0, 34.0)
+	x += 120.0
+	r["undo"] = Rect2(x, 12.0, 76.0, 34.0)
+	x += 84.0
+	r["clear"] = Rect2(x, 12.0, 76.0, 34.0)
+	return r
+
+func _gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var pos: Vector2 = event.position
+		if event.pressed:
+			if pos.y < BAR_H:
+				if event.button_index == MOUSE_BUTTON_LEFT:
+					_click_tool(pos)
+			elif event.button_index == MOUSE_BUTTON_RIGHT or (event.button_index == MOUSE_BUTTON_LEFT and eraser_on):
+				action = "erase"
+				_erase_at(pos)
+			elif event.button_index == MOUSE_BUTTON_LEFT:
+				action = "draw"
+				strokes.append({"color": PALETTE[pen_color], "width": WIDTHS[pen_width], "points": PackedVector2Array([pos])})
+		else:
+			action = ""
+		accept_event()
+	elif event is InputEventMouseMotion:
+		hover = event.position
+		var left: bool = (event.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0
+		var right: bool = (event.button_mask & MOUSE_BUTTON_MASK_RIGHT) != 0
+		if action != "" and not left and not right:
+			action = ""   # the button was let go outside the monitor
+		if action == "erase":
+			_erase_at(event.position)
+		elif action == "draw" and not strokes.is_empty() and event.position.y >= BAR_H:
+			var pts: PackedVector2Array = strokes[strokes.size() - 1]["points"]
+			if pts[pts.size() - 1].distance_to(event.position) >= 2.5:
+				pts.append(event.position)
+				strokes[strokes.size() - 1]["points"] = pts
+
+func _unhandled_key_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo and event.ctrl_pressed and event.keycode == KEY_Z:
+		undo()
+
+func _click_tool(pos: Vector2) -> void:
+	var rects := _tool_rects()
+	for i in PALETTE.size():
+		if rects["color%d" % i].has_point(pos):
+			pen_color = i
+			eraser_on = false
+	if rects["eraser"].has_point(pos):
+		eraser_on = not eraser_on
+	elif rects["size"].has_point(pos):
+		pen_width = (pen_width + 1) % WIDTHS.size()
+	elif rects["undo"].has_point(pos):
+		undo()
+	elif rects["clear"].has_point(pos):
+		strokes.clear()
+
+func undo() -> void:
+	if not strokes.is_empty():
+		strokes.pop_back()
+
+# removes every line that passes near the point
+func _erase_at(p: Vector2) -> void:
+	for i in range(strokes.size() - 1, -1, -1):
+		var pts: PackedVector2Array = strokes[i]["points"]
+		var hit := false
+		if pts.size() == 1:
+			hit = pts[0].distance_to(p) <= ERASE_RADIUS
+		else:
+			for k in pts.size() - 1:
+				if Geometry2D.get_closest_point_to_segment(p, pts[k], pts[k + 1]).distance_to(p) <= ERASE_RADIUS:
+					hit = true
+					break
+		if hit:
+			strokes.remove_at(i)
+
+func _draw_notes() -> void:
+	for st in strokes:
+		var pts: PackedVector2Array = st["points"]
+		var col: Color = st["color"]
+		var w: float = st["width"]
+		if pts.size() == 1:
+			draw_circle(pts[0], w / 2.0, col)
+		else:
+			draw_polyline(pts, col, w, true)
+			draw_circle(pts[0], w / 2.0, col)
+			draw_circle(pts[pts.size() - 1], w / 2.0, col)
+	# the tool bar
+	draw_rect(Rect2(0, 0, size.x, BAR_H), Color(0.03, 0.11, 0.3))
+	var font := ThemeDB.fallback_font
+	var rects := _tool_rects()
+	for i in PALETTE.size():
+		var rc: Rect2 = rects["color%d" % i]
+		draw_rect(rc, PALETTE[i])
+		if i == pen_color and not eraser_on:
+			draw_rect(rc.grow(4.0), Color(1, 1, 1), false, 3.0)
+	_draw_button(rects["eraser"], "Eraser", eraser_on)
+	_draw_button(rects["size"], "Pen: " + ("thin" if pen_width == 0 else "thick"), false)
+	_draw_button(rects["undo"], "Undo", false)
+	_draw_button(rects["clear"], "Clear", false)
+	var hint_x: float = rects["clear"].end.x + 24.0
+	draw_string(font, Vector2(hint_x, 36.0), "Left mouse: draw    Right mouse: erase    Ctrl+Z: undo", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.75, 0.85, 1.0, 0.8))
+	# the pen / eraser outline under the mouse
+	if hover.y >= BAR_H:
+		if eraser_on or action == "erase":
+			draw_arc(hover, ERASE_RADIUS, 0.0, TAU, 20, Color(1, 1, 1, 0.8), 2.0)
+		else:
+			draw_arc(hover, WIDTHS[pen_width] / 2.0 + 2.0, 0.0, TAU, 14, PALETTE[pen_color], 1.5)
+
+func _draw_button(rc: Rect2, text: String, on: bool) -> void:
+	draw_rect(rc, Color(0.2, 0.4, 0.8) if on else Color(0.08, 0.22, 0.5))
+	draw_rect(rc, Color(0.92, 0.96, 1.0), false, 2.0)
+	draw_string(ThemeDB.fallback_font, rc.position + Vector2(0.0, 23.0), text, HORIZONTAL_ALIGNMENT_CENTER, rc.size.x, 18, Color(0.92, 0.96, 1.0))
 
 func _seg(a: Vector2, b: Vector2, origin: Vector2, s: float, col: Color, width: float) -> void:
 	draw_line(origin + _tf(a) * s, origin + _tf(b) * s, col, width)

@@ -31,12 +31,15 @@ var ghost_pos := Vector3.ZERO
 var ghost_yaw := 0.0
 var ghost_pitch := 0.0
 
-var guard = null
+var guards: Array = []              # every guard in the level (the first is number 0)
+const ALERT_RANGE := 25.0           # when one guard starts a chase, the other guards this close come to the spot (0 = off)
 var player_node = null
 var door_cells := {}
 var runner_pos := Vector3.ZERO
 var runner_light := true
 var runner_hidden := false          # true while the Runner is inside a hiding box
+var runner_sprinting := false       # true while the Runner is sprinting (the guard can hear it)
+var sprint_alarmed := false         # this sprint already cost an alarm point
 var blocked_cells := {}             # cells (Vector2i) where a hiding box stands: the guard walks around them
 
 var has_target := false
@@ -64,6 +67,9 @@ var cam_system = null
 var locksmith = null
 var keypad = null
 var door_rooms := {}
+var keypad_panels := {}   # door id -> the keypad on the wall next to it
+var lock_hint := Label.new()
+var _hint_tween: Tween = null
 var door_locked := {}   # door id -> true if it needs a code (level file: "locked": false makes a plain door)
 var room = null
 var door_centers := {}
@@ -118,6 +124,7 @@ func _ready() -> void:
 		bp_layer.add_child(blueprint)
 		blueprint.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		blueprint.setup(MAP, randi() % 4, randi() % 2 == 0, _find_cell("T"))
+		blueprint.set_cameras(cam_cells, CAM_FACING)   # the Navigator sees where the numbered cameras are
 	
 	_spawn_guard()
 	_setup_locks()
@@ -143,8 +150,8 @@ func _process(delta: float) -> void:
 		clock += delta
 		if is_runner:
 			elapsed += delta
-		if blueprint != null:
-			blueprint.time_left = maxf(HEIST_TIME - clock, 0.0)
+		if room != null:
+			room.set_time_left(maxf(HEIST_TIME - clock, 0.0))   # the clock on the desk
 		if clock >= HEIST_TIME and Net.is_online() and multiplayer.is_server():
 			_show_lose("Time ran out!")
 			Net.send_event("timeout", 0.0)
@@ -217,6 +224,12 @@ func _make_hiding_boxes() -> void:
 		blocked_cells[cell] = true
 
 # called by the Runner's player when he gets into / out of a box
+func set_runner_sprinting(s: bool) -> void:
+	runner_sprinting = s
+	if not s:
+		sprint_alarmed = false
+	Net.send_event("sprint", 1.0 if s else 0.0)
+
 func set_runner_hidden(h: bool) -> void:
 	var was := runner_hidden
 	runner_hidden = h
@@ -228,7 +241,7 @@ func set_runner_hidden(h: bool) -> void:
 # If so, the guard knows which box and goes to arrest him. If not, nothing happens here: the guard just
 # keeps doing what he was doing (going to where the Runner was spotted, looking around, going back to patrol).
 func _check_seen_hiding() -> void:
-	if guard == null or not guard.authority:
+	if guards.is_empty() or not guards[0].authority:
 		return
 	var cam := -1
 	if cam_system != null:
@@ -236,8 +249,53 @@ func _check_seen_hiding() -> void:
 	if cam >= 0:
 		cam_system.flash(cam)
 		Net.send_event("spotted", float(cam + 1))
-	if cam >= 0 or guard.sees_runner_now():
-		guard.arrest(nearest_box_pos(runner_pos))
+	# a guard who saw it arrests him; otherwise (a camera saw it) the nearest guard goes
+	var seer: Node = null
+	var seer_d := INF
+	for g in guards:
+		var d: float = g.global_position.distance_to(runner_pos)
+		if g.sees_runner_now() and d < seer_d:
+			seer = g
+			seer_d = d
+	if seer == null and cam >= 0:
+		seer = nearest_guard(runner_pos, false)
+	if seer != null:
+		seer.arrest(nearest_box_pos(runner_pos))
+
+# the guard nearest to a point; with free_only, guards already chasing / arresting are skipped
+func nearest_guard(pos: Vector3, free_only: bool) -> Node:
+	var best: Node = null
+	var best_d := INF
+	for g in guards:
+		if free_only and g.is_busy():
+			continue
+		var d: float = g.global_position.distance_to(pos)
+		if d < best_d:
+			best_d = d
+			best = g
+	return best
+
+# send the nearest free guard to a spot (camera alerts, the Hacker's phone, tampering)
+func rush_nearest(pos: Vector3) -> void:
+	var g := nearest_guard(pos, true)
+	if g != null:
+		g.rush(pos)
+
+# does any guard hear a noise here? (the alarm point is added once)
+func guards_hear(pos: Vector3) -> bool:
+	var heard := false
+	for g in guards:
+		if g.hear(pos):
+			heard = true
+	return heard
+
+# a guard started chasing: the others close enough come to where the Runner is
+func alert_guards(source: Node) -> void:
+	if ALERT_RANGE <= 0.0:
+		return
+	for g in guards:
+		if g != source and not g.is_busy() and g.global_position.distance_to(source.global_position) <= ALERT_RANGE:
+			g.rush(runner_pos)
 
 func nearest_box_pos(pos: Vector3) -> Vector3:
 	var best := pos
@@ -472,8 +530,12 @@ func _on_event(kind: String, value: float) -> void:
 		"timeout":
 			_show_lose("Time ran out!")
 		"loud":
-			if guard != null:
-				guard.hear(runner_pos)
+			if guards_hear(runner_pos):
+				add_alarm(1)
+		"sprint":
+			runner_sprinting = value > 0.5
+			if not runner_sprinting:
+				sprint_alarmed = false
 		"hide":
 			var was_hidden := runner_hidden
 			runner_hidden = value > 0.5
@@ -500,6 +562,12 @@ func _on_event(kind: String, value: float) -> void:
 		"camstate":
 			if cam_system != null:
 				cam_system.apply_state(value)
+		"aimreq":
+			if cam_system != null:
+				cam_system.handle_aim_request(value)
+		"aim":
+			if cam_system != null:
+				cam_system.apply_aim(value)
 		"guess":
 			if multiplayer.is_server():
 				_check_guess(floori(value / 10000.0), "%04d" % (int(value) % 10000))
@@ -533,20 +601,26 @@ func _show_lose(reason: String) -> void:
 	win_label.text = "HEIST FAILED\n%s\n\n%s" % [reason, hint]
 	win_label.visible = true
 
+# every guard has his own patrol route. A level lists them in GUARD_ROUTES (an array of routes, one per guard);
+# a level with only GUARD_WAYPOINTS has a single guard.
 func _spawn_guard() -> void:
-	var wps: Array = level["GUARD_WAYPOINTS"]
-	guard = preload("res://scripts/guard.gd").new()
-	add_child(guard)
-	guard.setup(self, MAP, door_cells, wps, multiplayer.is_server())
+	var routes: Array = level.get("GUARD_ROUTES", [])
+	if routes.is_empty():
+		routes = [level["GUARD_WAYPOINTS"]]
+	for i in routes.size():
+		var g = preload("res://scripts/guard.gd").new()
+		add_child(g)
+		g.setup(self, MAP, door_cells, routes[i], multiplayer.is_server(), i)
+		guards.append(g)
 
-func _on_guard_state(pos: Vector3, yaw: float) -> void:
-	if guard != null:
-		guard.set_net_state(pos, yaw)
+func _on_guard_state(id: int, pos: Vector3, yaw: float) -> void:
+	if id >= 0 and id < guards.size():
+		guards[id].set_net_state(pos, yaw)
 
 func _on_loud() -> void:
 	if multiplayer.is_server():
-		if guard != null:
-			guard.hear(runner_pos)
+		if guards_hear(runner_pos):
+			add_alarm(1)
 	else:
 		Net.send_event("loud", 0.0)
 
@@ -629,9 +703,12 @@ func _setup_locks() -> void:
 		if door_locked.get(id, true):
 			coded_rooms[id] = door_rooms[id]
 	locksmith.generate(Net.heist_seed, coded_rooms, level)
+	for id in coded_rooms:
+		locksmith.colors[id] = doors[id].door_color
 	for id in doors:
 		doors[id].locked = door_locked.get(id, true)
 		doors[id].locked_attempt.connect(_on_locked_attempt)
+	_make_keypad_panels()
 	if is_runner:
 		keypad = preload("res://scripts/keypad.gd").new()
 		add_child(keypad)
@@ -639,15 +716,95 @@ func _setup_locks() -> void:
 		keypad.closed.connect(_on_keypad_closed)
 		if not has_locksmith:
 			keypad.notes = locksmith.notebook_text()
+		var hint_layer := CanvasLayer.new()
+		add_child(hint_layer)
+		lock_hint.text = "Locked. Use the keypad next to the door."
+		lock_hint.add_theme_font_size_override("font_size", 24)
+		lock_hint.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+		lock_hint.offset_top = -130.0
+		lock_hint.offset_bottom = -90.0
+		lock_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		lock_hint.modulate.a = 0.0
+		hint_layer.add_child(lock_hint)
 	if my_role == "Locksmith":
 		var view := preload("res://scripts/locksmith_view.gd").new()
 		room.left_vp.add_child(view)
 		view.setup(locksmith)
 
-func _on_locked_attempt(id: int) -> void:
-	if is_runner and keypad != null and not won and not keypad.visible:
-		player_node.input_locked = true
-		keypad.open(id)
+# E on a locked door from the hall side: the code goes in at the keypad on the wall, not at the door
+func _on_locked_attempt(_id: int) -> void:
+	if not is_runner or won:
+		return
+	if _hint_tween != null:
+		_hint_tween.kill()
+	lock_hint.modulate.a = 1.0
+	_hint_tween = create_tween()
+	_hint_tween.tween_interval(1.5)
+	_hint_tween.tween_property(lock_hint, "modulate:a", 0.0, 0.5)
+
+# E on a wall keypad: opens the keypad screen
+func _on_keypad_panel_used(id: int) -> void:
+	if not is_runner or keypad == null or won or keypad.visible:
+		return
+	if not doors.has(id) or not doors[id].locked:
+		return
+	player_node.input_locked = true
+	keypad.open(id, locksmith.worn.get(id, []))
+
+# puts a keypad on the wall next to every locked door, on the hall side
+func _make_keypad_panels() -> void:
+	var PanelScript := preload("res://scripts/keypad_panel.gd")
+	for cell in door_cells:
+		var door = door_cells[cell]
+		var id: int = door.door_id
+		if not door_locked.get(id, true):
+			continue
+		var c: int = cell.x
+		var r: int = cell.y
+		var center: Vector3 = door_centers[id]
+		var rd: Vector3 = door.room_dir
+		var ns_wall: bool = not (_is_wall(c - 1, r) and _is_wall(c + 1, r))   # the wall runs north-south
+		# the hall faces of the wall: [the step from the door cell into the hall, yaw of the keypad]
+		var faces: Array = []
+		if ns_wall:
+			if rd.x >= 0.0:
+				faces.append([Vector2i(-1, 0), -90.0])
+			if rd.x <= 0.0:
+				faces.append([Vector2i(1, 0), 90.0])
+		else:
+			if rd.z <= 0.0:
+				faces.append([Vector2i(0, 1), 0.0])
+			if rd.z >= 0.0:
+				faces.append([Vector2i(0, -1), 180.0])
+		for f in faces:
+			var step: Vector2i = f[0]
+			# the plaques hang on the south side of a north-south wall and the east side of an east-west wall,
+			# so the keypad prefers the other side. It needs wall behind it and free floor in front of it.
+			var pref := 1 if ns_wall else -1
+			var chosen := 0
+			for side in [pref, -pref]:
+				var lat := Vector2i(0, side) if ns_wall else Vector2i(side, 0)
+				if _is_wall(c + lat.x, r + lat.y) and not _is_wall(c + lat.x + step.x, r + lat.y + step.y):
+					chosen = side
+					break
+			if chosen == 0:
+				chosen = pref   # nothing fits, use the normal spot anyway
+			var by_plaque := chosen != pref   # then it hangs lower and closer, under the plaque
+			var off: float = (1.45 if by_plaque else 1.55) * chosen
+			var lateral := Vector3(0, 0, off) if ns_wall else Vector3(off, 0, 0)
+			var panel = PanelScript.new()
+			panel.position = center + Vector3(step.x, 0, step.y) + lateral + Vector3(0, 0.85 if by_plaque else 1.2, 0)
+			panel.rotation_degrees.y = f[1]
+			add_child(panel)
+			panel.build(id, locksmith.worn.get(id, []), true)
+			panel.used.connect(_on_keypad_panel_used)
+			if not keypad_panels.has(id):
+				keypad_panels[id] = []
+			keypad_panels[id].append(panel)
+
+func _set_panel_lights(id: int, locked: bool) -> void:
+	for p in keypad_panels.get(id, []):
+		p.set_locked(locked)
 
 func _on_keypad_closed() -> void:
 	if player_node != null:
@@ -675,6 +832,7 @@ func _check_guess(id: int, code: String) -> void:
 func _unlock_door(id: int) -> void:
 	if doors.has(id):
 		doors[id].locked = false
+	_set_panel_lights(id, false)
 	if is_runner and keypad != null and keypad.visible and keypad.door_id == id:
 		keypad.close()
 		if not doors[id].is_open:
@@ -723,6 +881,7 @@ func secure_door(id: int) -> void:
 func _relock(id: int) -> void:
 	if doors.has(id):
 		doors[id].locked = door_locked.get(id, true)
+	_set_panel_lights(id, door_locked.get(id, true))
 
 # the door model is shorter than the wall: fill the space above it with a solid block
 func _make_lintel(pos: Vector3, leaf_h: float) -> void:
@@ -781,8 +940,8 @@ func _do_hack(ability: int, target: int) -> void:
 				_unlock_door(target)
 				Net.send_event("unlock", float(target))
 		3:
-			if guard != null and door_centers.has(target):
-				guard.rush(door_centers[target] + doors[target].room_dir * 6.0)
+			if door_centers.has(target):
+				rush_nearest(door_centers[target] + doors[target].room_dir * 6.0)
 
 func _end_blackout() -> void:
 	if won or lights_on:

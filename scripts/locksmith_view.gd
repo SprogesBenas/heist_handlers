@@ -7,6 +7,7 @@ var app_title := Label.new()
 var reader_title := Label.new()
 var reader_body := Label.new()
 var current_app := ""
+var search := LineEdit.new()
 var token := 0
 
 func setup(d) -> void:
@@ -18,7 +19,7 @@ func setup(d) -> void:
 	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	add_child(bg)
 
-	# --- door codes notepad on the left: he fills in the notes himself ---
+	# --- the doors on the left: he works out each door's code and keeps his own notes ---
 	var pad := PanelContainer.new()
 	pad.anchor_bottom = 1.0
 	pad.offset_left = 20.0
@@ -26,11 +27,15 @@ func setup(d) -> void:
 	pad.offset_right = 450.0
 	pad.offset_bottom = -20.0
 	add_child(pad)
+	var pad_scroll := ScrollContainer.new()
+	pad_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	pad.add_child(pad_scroll)
 	var pad_box := VBoxContainer.new()
 	pad_box.add_theme_constant_override("separation", 14)
-	pad.add_child(pad_box)
+	pad_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	pad_scroll.add_child(pad_box)
 	var pad_title := Label.new()
-	pad_title.text = "DOOR CODES"
+	pad_title.text = "DOORS"
 	pad_title.add_theme_font_size_override("font_size", 26)
 	pad_box.add_child(pad_title)
 	var intro := Label.new()
@@ -41,12 +46,18 @@ func setup(d) -> void:
 	pad_box.add_child(intro)
 	for id in data.order:
 		var row := VBoxContainer.new()
-		var head := Label.new()
-		head.text = "%s    \"%s\"" % [data.codes[id], data.labels[id]]
-		head.add_theme_font_size_override("font_size", 22)
+		var head := HBoxContainer.new()
+		var swatch := ColorRect.new()
+		swatch.color = data.colors.get(id, Color(0.6, 0.6, 0.6))
+		swatch.custom_minimum_size = Vector2(18, 28)
+		head.add_child(swatch)
+		var name_label := Label.new()
+		name_label.text = "  " + str(data.rooms[id])
+		name_label.add_theme_font_size_override("font_size", 22)
+		head.add_child(name_label)
 		row.add_child(head)
 		var note := LineEdit.new()
-		note.placeholder_text = "whose code is it? which door?"
+		note.placeholder_text = "code so far, e.g. 4 _ _ 8   worn keys: ..."
 		note.add_theme_font_size_override("font_size", 18)
 		note.custom_minimum_size = Vector2(390, 0)
 		row.add_child(note)
@@ -69,6 +80,18 @@ func setup(d) -> void:
 		b.add_theme_font_size_override("font_size", 22)
 		b.pressed.connect(_open_app.bind(app["id"], app["name"]))
 		bar.add_child(b)
+
+	# --- search: lists every file, in every app, that contains the typed letters ---
+	search.placeholder_text = "Search all files (try a room name)..."
+	search.clear_button_enabled = true
+	search.add_theme_font_size_override("font_size", 20)
+	search.anchor_right = 1.0
+	search.offset_left = 470.0
+	search.offset_top = 200.0
+	search.offset_right = -450.0
+	search.offset_bottom = 244.0
+	search.text_changed.connect(_on_search_changed)
+	add_child(search)
 
 	# --- app window: file list on the left, reader on the right ---
 	window.anchor_right = 1.0
@@ -112,6 +135,7 @@ func setup(d) -> void:
 
 func _open_app(app_id: String, app_name: String) -> void:
 	current_app = app_id
+	search.text = ""
 	token += 1
 	window.visible = true
 	app_title.text = app_name
@@ -119,20 +143,50 @@ func _open_app(app_id: String, app_name: String) -> void:
 	reader_body.text = "Pick a file."
 	_rebuild_list()
 
+func _on_search_changed(_text: String) -> void:
+	if search.text.strip_edges() != "":
+		window.visible = true
+	elif current_app == "":
+		window.visible = false
+	_rebuild_list()
+
+func _app_name(app_id: String) -> String:
+	for a in data.apps:
+		if a["id"] == app_id:
+			return a["name"]
+	return app_id
+
+# with a search typed: every file (any app) whose title or text contains it, ignoring capitals.
+# without: the files of the open app.
 func _rebuild_list() -> void:
 	for c in list_box.get_children():
 		c.queue_free()
+	var q: String = search.text.strip_edges().to_lower()
+	var found := 0
 	for doc in data.docs:
-		if doc["app"] != current_app:
+		if q == "":
+			if doc["app"] != current_app:
+				continue
+		elif (doc["title"] + "\n" + doc["body"]).to_lower().find(q) == -1:
 			continue
+		found += 1
 		var b := Button.new()
-		b.text = ("[read]  " if doc["read"] else "") + doc["title"]
+		var prefix := "[%s]  " % _app_name(doc["app"]) if q != "" else ""
+		b.text = prefix + ("[read]  " if doc["read"] else "") + doc["title"]
 		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		b.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		b.custom_minimum_size = Vector2(240, 0)
 		b.add_theme_font_size_override("font_size", 16)
 		b.pressed.connect(_open_doc.bind(doc))
 		list_box.add_child(b)
+	if q != "":
+		app_title.text = "Search: %d file%s" % [found, "" if found == 1 else "s"]
+		if found == 0:
+			var none := Label.new()
+			none.text = "No file contains that."
+			list_box.add_child(none)
+	else:
+		app_title.text = _app_name(current_app)
 
 func _open_doc(doc: Dictionary) -> void:
 	token += 1

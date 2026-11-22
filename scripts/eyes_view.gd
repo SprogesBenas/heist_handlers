@@ -9,6 +9,8 @@ var tiles: Array = []
 var recorded: Array = []   # the pre-heist recording of each camera
 var frozen: Array = []     # the frame captured when a camera was frozen
 var selected := 0
+var aim_timer := 0.0
+const AIM_REPEAT := 0.15   # while an arrow key is held, one step this often
 var hint := Label.new()
 var _main_vp: Viewport
 
@@ -86,10 +88,14 @@ func setup(cam_system: Node) -> void:
 
 		recorded.append(null)
 		frozen.append(null)
-		tiles.append({"sub": sub, "rect": rect, "mat": mat, "label": label, "status": status,
+		var aim_label := Label.new()
+		aim_label.add_theme_font_size_override("font_size", 18)
+		aim_label.modulate = Color(1, 1, 1, 0.7)
+		rect.add_child(aim_label)
+		tiles.append({"sub": sub, "cam": cam, "aim": aim_label, "rect": rect, "mat": mat, "label": label, "status": status,
 				"bar": bar, "flash": flash, "timer": float(i) / n / TILE_FPS})
 
-	hint.text = "1-%d: select camera     F: freeze     S: swap to recorded feed" % n
+	hint.text = "1-%d: select camera     arrows: aim     F: freeze     S: swap to recorded feed" % n
 	hint.add_theme_font_size_override("font_size", 22)
 	hint.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 	hint.offset_top = -36.0
@@ -104,8 +110,8 @@ func setup(cam_system: Node) -> void:
 func _capture_recordings() -> void:
 	var b: Node = cs.building
 	var hidden: Array = []
-	if b.guard != null:
-		hidden.append(b.guard)
+	for g in b.guards:
+		hidden.append(g)
 	if b.ghost != null:
 		hidden.append(b.ghost)
 	for node in hidden:
@@ -142,6 +148,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		selected = clampi(selected, 0, tiles.size() - 1)
 
 func _process(delta: float) -> void:
+	_aim_input(delta)
 	for i in tiles.size():
 		var t: Dictionary = tiles[i]
 		var sub: SubViewport = t["sub"]
@@ -150,6 +157,7 @@ func _process(delta: float) -> void:
 			t["timer"] = float(t["timer"]) + 1.0 / TILE_FPS
 			sub.render_target_update_mode = SubViewport.UPDATE_ONCE
 
+		(t["cam"] as Camera3D).global_transform = cs.mounts[i].global_transform   # follows the real aim
 		var m: int = cs.mode[i]
 		var tex: Texture2D = sub.get_texture()
 		var degrade := 0.0
@@ -163,6 +171,10 @@ func _process(delta: float) -> void:
 			text = "FROZEN %ds" % ceili(cs.mode_t[i])
 		elif m == CamSystem.Mode.RECHARGE:
 			text = "recharge %ds" % ceili(cs.mode_t[i])
+		elif cs.swap_cd > 0.0:
+			text = "swap ready in %ds" % ceili(cs.swap_cd)
+		elif cs.mode.has(CamSystem.Mode.SWAPPED):
+			text = "swap busy"
 
 		var rect: TextureRect = t["rect"]
 		rect.texture = tex
@@ -172,12 +184,30 @@ func _process(delta: float) -> void:
 		status.position = Vector2(rect.size.x - 170.0, rect.size.y - 34.0)
 		(t["label"] as Label).add_theme_color_override("font_color", Color(1, 1, 0.3) if i == selected else Color.WHITE)
 
+		var aim_label: Label = t["aim"]
+		var ap: int = cs.aim_pan[i]
+		var at: int = cs.aim_tilt[i]
+		aim_label.text = "" if ap == 0 and at == 0 else "aim %+d / %+d" % [ap * int(cs.AIM_STEP), at * int(cs.AIM_STEP)]
+		aim_label.position = Vector2(rect.size.x - 120.0, 4.0)
+
 		var s: float = cs.suspicion[i]
 		var bar: ColorRect = t["bar"]
 		bar.size = Vector2(rect.size.x * s, 10.0)
 		bar.position = Vector2(0.0, rect.size.y - 10.0)
 		bar.color = Color(s, 1.0 - 0.8 * s, 0.2)
 		(t["flash"] as ColorRect).visible = cs.flash_t[i] > 0.0
+
+# arrow keys turn the selected camera: left/right = sideways, up/down = tilt
+func _aim_input(delta: float) -> void:
+	var dp := int(Input.is_physical_key_pressed(KEY_RIGHT)) - int(Input.is_physical_key_pressed(KEY_LEFT))
+	var dt := int(Input.is_physical_key_pressed(KEY_UP)) - int(Input.is_physical_key_pressed(KEY_DOWN))
+	if dp == 0 and dt == 0:
+		aim_timer = 0.0
+		return
+	aim_timer -= delta
+	if aim_timer <= 0.0:
+		aim_timer = AIM_REPEAT
+		cs.request_aim(selected, dp, dt)
 
 func _exit_tree() -> void:
 	if is_instance_valid(_main_vp):
