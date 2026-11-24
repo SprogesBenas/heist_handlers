@@ -23,10 +23,19 @@ var is_open := false
 var closed_y := 0.0
 var angle := 0.0
 var tween: Tween
+var hold_left := 0.0   # while above zero the door is held shut by the Hacker: nobody can open it, guards wait
 
 # height of the door leaf when the model is scaled to fill the opening's width
 static func leaf_height(width: float) -> float:
 	return MODEL_H * width / MODEL_W
+
+# the Hacker holds this door shut for a few seconds (the host closes it first if it was open)
+func hold(seconds: float) -> void:
+	hold_left = seconds
+
+func _process(delta: float) -> void:
+	if hold_left > 0.0:
+		hold_left = maxf(hold_left - delta, 0.0)
 
 func _ready() -> void:
 	closed_y = rotation_degrees.y
@@ -75,6 +84,8 @@ func _add_model() -> void:
 
 # Called by the local player pressing E. A locked door asks for a code instead.
 func interact(from_pos: Vector3 = Vector3.ZERO, force := false) -> void:
+	if hold_left > 0.0:
+		return   # held shut
 	if locked and not is_open and not force:
 		# a locked door still opens freely from the room side
 		var inside := room_dir != Vector3.ZERO and (from_pos - global_position).dot(room_dir) > 0.0

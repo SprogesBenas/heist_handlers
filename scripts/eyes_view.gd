@@ -59,6 +59,8 @@ func setup(cam_system: Node) -> void:
 		mat.shader = shader
 		mat.set_shader_parameter("grain", 0.25)
 		rect.material = mat
+		rect.mouse_filter = Control.MOUSE_FILTER_STOP   # click a camera to select it
+		rect.gui_input.connect(_on_tile_input.bind(i))
 		grid.add_child(rect)
 
 		var label := Label.new()
@@ -71,7 +73,16 @@ func setup(cam_system: Node) -> void:
 		status.modulate = Color(1, 1, 1, 0.7)
 		rect.add_child(status)
 		var bar := ColorRect.new()
+		bar.mouse_filter = Control.MOUSE_FILTER_IGNORE   # so a click on the bar still selects the camera
 		rect.add_child(bar)
+		var frame := ReferenceRect.new()                 # yellow border around the selected camera
+		frame.editor_only = false
+		frame.border_color = Color(1, 1, 0.3)
+		frame.border_width = 4.0
+		frame.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		frame.visible = false
+		rect.add_child(frame)
 		var flash := ColorRect.new()
 		flash.color = Color(1, 0, 0, 0.4)
 		flash.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -92,10 +103,10 @@ func setup(cam_system: Node) -> void:
 		aim_label.add_theme_font_size_override("font_size", 18)
 		aim_label.modulate = Color(1, 1, 1, 0.7)
 		rect.add_child(aim_label)
-		tiles.append({"sub": sub, "cam": cam, "aim": aim_label, "rect": rect, "mat": mat, "label": label, "status": status,
+		tiles.append({"sub": sub, "cam": cam, "aim": aim_label, "frame": frame, "rect": rect, "mat": mat, "label": label, "status": status,
 				"bar": bar, "flash": flash, "timer": float(i) / n / TILE_FPS})
 
-	hint.text = "1-%d: select camera     arrows: aim     F: freeze     S: swap to recorded feed" % n
+	hint.text = "click or 1-%d: select camera     arrows: aim     F: freeze     S: swap to recorded feed" % n
 	hint.add_theme_font_size_override("font_size", 22)
 	hint.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 	hint.offset_top = -36.0
@@ -183,6 +194,7 @@ func _process(delta: float) -> void:
 		status.text = text
 		status.position = Vector2(rect.size.x - 170.0, rect.size.y - 34.0)
 		(t["label"] as Label).add_theme_color_override("font_color", Color(1, 1, 0.3) if i == selected else Color.WHITE)
+		(t["frame"] as ReferenceRect).visible = i == selected
 
 		var aim_label: Label = t["aim"]
 		var ap: int = cs.aim_pan[i]
@@ -196,6 +208,10 @@ func _process(delta: float) -> void:
 		bar.position = Vector2(0.0, rect.size.y - 10.0)
 		bar.color = Color(s, 1.0 - 0.8 * s, 0.2)
 		(t["flash"] as ColorRect).visible = cs.flash_t[i] > 0.0
+
+func _on_tile_input(event: InputEvent, index: int) -> void:
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		selected = index
 
 # arrow keys turn the selected camera: left/right = sideways, up/down = tilt
 func _aim_input(delta: float) -> void:

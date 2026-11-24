@@ -54,7 +54,13 @@ var alarm := 0
 var alarm_label := Label.new()
 const LIGHT_AMBIENT := 0.6
 const ROOM_ORIGIN := Vector3(300.0, 0.0, 300.0)   # the Handler's bedroom, far from the building
-const BLACKOUT_TIME := 20.0   # how long the Hacker's Lights Out lasts
+const BLACKOUT_TIME := 5.0    # how long the Hacker's Lights Out lasts
+const HOLD_TIME := 3.0        # how long the Hacker can hold a door shut (needs the door's code)
+const RADIO_COOLDOWN := 4.0   # the same guard doesn't repeat the same radio message more often than this (seconds)
+
+signal radio_message(text: String, at: float)   # a line on the guard radio (the Hacker's log listens to this)
+signal hack_result(ok: bool)                    # the Hacker typed a door code: right or wrong
+
 const LIGHT_SUN := 0.7
 var lights_on := true
 var env: Environment
@@ -65,6 +71,9 @@ var cam_cells := {}
 var cam_system = null
 
 var locksmith = null
+var hacker_view = null
+var radio_last := {}
+var ring_stream: AudioStreamWAV = null
 var keypad = null
 var door_rooms := {}
 var keypad_panels := {}   # door id -> the keypad on the wall next to it
@@ -112,10 +121,12 @@ func _ready() -> void:
 	if my_role == "Hacker":
 		var rooms_list: Array = []
 		for id in door_rooms:
-			rooms_list.append({"id": id, "name": door_rooms[id]})
+			if door_locked.get(id, true):   # only the doors that have a keypad
+				rooms_list.append({"id": id, "name": door_rooms[id]})
 		var hv := preload("res://scripts/hacker_view.gd").new()
 		room.left_vp.add_child(hv)
 		hv.setup(self, rooms_list)
+		hacker_view = hv
 
 	if my_role == "Navigator":
 		var bp_layer := CanvasLayer.new()
@@ -229,6 +240,10 @@ func set_runner_sprinting(s: bool) -> void:
 	if not s:
 		sprint_alarmed = false
 	Net.send_event("sprint", 1.0 if s else 0.0)
+
+# crouching / rolling / lying on the floor: 0 stand, 1 crouch, 2 roll, 3 stumble (the Handlers' copy of the Runner copies it)
+func set_runner_stance(st: int) -> void:
+	Net.send_event("stance", float(st))
 
 func set_runner_hidden(h: bool) -> void:
 	var was := runner_hidden
@@ -391,6 +406,12 @@ func _spawn_player(pos: Vector3, c: int, r: int) -> void:
 	runner_pos = pos
 	if not is_runner:
 		ghost = p
+		var runner_id := 0
+		for id in Net.roles:
+			if Net.roles[id] == "Runner":
+				runner_id = id
+		if p.rig != null:
+			p.rig.set_shirt_color(Net.shirt_of(runner_id))   # the Handlers see the Runner in the shirt he picked in the lobby
 		ghost_pos = p.position
 		ghost_yaw = p.rotation.y
 		ghost_pitch = 0.0
@@ -536,6 +557,9 @@ func _on_event(kind: String, value: float) -> void:
 			runner_sprinting = value > 0.5
 			if not runner_sprinting:
 				sprint_alarmed = false
+		"stance":
+			if ghost != null:
+				ghost.set_stance_visual(int(value))
 		"hide":
 			var was_hidden := runner_hidden
 			runner_hidden = value > 0.5
@@ -576,6 +600,20 @@ func _on_event(kind: String, value: float) -> void:
 		"hack":
 			if multiplayer.is_server():
 				_do_hack(floori(value / 100.0), int(value) % 100)
+		"doorcode":
+			if multiplayer.is_server():
+				var n := int(value)
+				_do_door_code(n / 1000000, (n / 10000) % 100, "%04d" % (n % 10000))
+		"hackres":
+			hack_result.emit(value > 0.5)
+		"radio":
+			_on_radio(int(value))
+		"hold":
+			if doors.has(int(value)) and not multiplayer.is_server():
+				doors[int(value)].hold(HOLD_TIME)
+		"ring":
+			if not multiplayer.is_server():
+				_ring_sound(int(value))
 		"relock":
 			_relock(int(value))
 		"badcode":
@@ -613,9 +651,9 @@ func _spawn_guard() -> void:
 		g.setup(self, MAP, door_cells, routes[i], multiplayer.is_server(), i)
 		guards.append(g)
 
-func _on_guard_state(id: int, pos: Vector3, yaw: float) -> void:
+func _on_guard_state(id: int, pos: Vector3, yaw: float, state: int) -> void:
 	if id >= 0 and id < guards.size():
-		guards[id].set_net_state(pos, yaw)
+		guards[id].set_net_state(pos, yaw, state)
 
 func _on_loud() -> void:
 	if multiplayer.is_server():
@@ -709,6 +747,11 @@ func _setup_locks() -> void:
 		doors[id].locked = door_locked.get(id, true)
 		doors[id].locked_attempt.connect(_on_locked_attempt)
 	_make_keypad_panels()
+	if hacker_view != null:
+		var numbers: Array = []
+		for ph in locksmith.phones:
+			numbers.append(ph["number"])
+		hacker_view.set_phones(numbers)
 	if is_runner:
 		keypad = preload("res://scripts/keypad.gd").new()
 		add_child(keypad)
@@ -914,7 +957,8 @@ func _load_level() -> void:
 	HEIST_TIME = level["TIME_LIMIT"]
 
 # ---------- the Hacker's abilities (the host does the work) ----------
-# ability 1 = Lights Out, 2 = Open Door (target = door id), 3 = Ring Phone (target = door id)
+# ability 1 = Lights Out (5 s), 3 = Ring Phone (target = the number's place in the phone list).
+# Opening or holding a door needs the door's code: see request_door_code.
 func request_hack(ability: int, target: int) -> void:
 	if multiplayer.is_server():
 		_do_hack(ability, target)
@@ -930,18 +974,133 @@ func _do_hack(ability: int, target: int) -> void:
 				set_lights(false)
 				Net.send_event("lights", 0.0)
 				get_tree().create_timer(BLACKOUT_TIME).timeout.connect(_end_blackout)
-		2:
-			if doors.has(target):
-				var door = doors[target]
-				door.locked = false
-				if not door.is_open:
-					# from the hall side, so it swings into the room
-					door.interact(door_centers[target] - door.room_dir * 2.0, true)
-				_unlock_door(target)
-				Net.send_event("unlock", float(target))
 		3:
-			if door_centers.has(target):
-				rush_nearest(door_centers[target] + doors[target].room_dir * 6.0)
+			if target >= 0 and target < locksmith.phones.size():
+				var rid: int = locksmith.phones[target]["room"]
+				if door_centers.has(rid):
+					_ring_sound(rid)
+					Net.send_event("ring", float(rid))
+					rush_nearest(door_centers[rid] + doors[rid].room_dir * 6.0)   # the nearest free guard goes to check the room
+
+# mode 1 = open the door, 2 = hold it shut. A wrong code adds an alarm point, like at the keypad.
+func request_door_code(mode: int, door_id: int, code: String) -> void:
+	if multiplayer.is_server():
+		_do_door_code(mode, door_id, code)
+	else:
+		Net.send_event("doorcode", float((mode * 100 + door_id) * 10000 + int(code)))
+
+func _do_door_code(mode: int, id: int, code: String) -> void:
+	if won or not doors.has(id) or not locksmith.codes.has(id):
+		hack_result.emit(false)
+		Net.send_event("hackres", 0.0)
+		return
+	var ok: bool = code == locksmith.codes[id]
+	hack_result.emit(ok)
+	Net.send_event("hackres", 1.0 if ok else 0.0)
+	if not ok:
+		add_alarm(1)
+		return
+	var door = doors[id]
+	if mode == 1:
+		door.locked = false
+		if not door.is_open:
+			# from the hall side, so it swings into the room
+			door.interact(door_centers[id] - door.room_dir * 2.0, true)
+		_unlock_door(id)
+		Net.send_event("unlock", float(id))
+	else:
+		if door.is_open:
+			door.interact(door_centers[id] - door.room_dir * 2.0, true)   # swing it shut first
+		door.hold(HOLD_TIME)
+		Net.send_event("hold", float(id))
+
+# ---------- the phone: it rings in a room (everybody hears it in 3D, the Runner too) ----------
+func _ring_sound(room_id: int) -> void:
+	if not door_centers.has(room_id):
+		return
+	var p := AudioStreamPlayer3D.new()
+	p.stream = _ring_stream()
+	p.unit_size = 6.0
+	p.max_distance = 40.0
+	add_child(p)
+	p.global_position = door_centers[room_id] + doors[room_id].room_dir * 4.0 + Vector3(0, 1.0, 0)
+	p.play()
+	get_tree().create_timer(6.2).timeout.connect(p.queue_free)
+
+# builds the ring tone in code: two tones, ring-ring, a pause, three times
+func _ring_stream() -> AudioStreamWAV:
+	if ring_stream != null:
+		return ring_stream
+	var rate := 16000
+	var cycle := [[0.4, true], [0.2, false], [0.4, true], [1.0, false]]
+	var total := 0
+	for seg in cycle:
+		total += int(seg[0] * rate)
+	var data := PackedByteArray()
+	data.resize(total * 3 * 2)
+	var idx := 0
+	for rep in 3:
+		for seg in cycle:
+			var n := int(seg[0] * rate)
+			for i in n:
+				var v := 0.0
+				if seg[1]:
+					var t := float(i) / rate
+					var fade := minf(minf(i / 200.0, (n - i) / 200.0), 1.0)
+					v = (sin(TAU * 440.0 * t) + sin(TAU * 480.0 * t)) * 0.2 * fade
+				data.encode_s16(idx * 2, int(v * 32767.0))
+				idx += 1
+	var st := AudioStreamWAV.new()
+	st.format = AudioStreamWAV.FORMAT_16_BITS
+	st.mix_rate = rate
+	st.stereo = false
+	st.data = data
+	ring_stream = st
+	return st
+
+# ---------- the guard radio ----------
+# kind 1 camera spotted him, 2 camera tampered, 3 a guard sees him, 4 a guard heard a noise, 5 a guard lost him, 6 a guard saw him hide
+func radio(kind: int, who: int, param: int) -> void:
+	if not multiplayer.is_server() or won:
+		return
+	var key := kind * 1000 + who
+	var now := Time.get_ticks_msec() / 1000.0
+	if radio_last.has(key) and now - radio_last[key] < RADIO_COOLDOWN:
+		return
+	radio_last[key] = now
+	var code := kind * 10000 + clampi(who, 0, 99) * 100 + clampi(param, 0, 99)
+	Net.send_event("radio", float(code))
+	_on_radio(code)
+
+func _on_radio(code: int) -> void:
+	radio_message.emit(radio_text(code / 10000, (code / 100) % 100, code % 100), clock)
+
+func radio_text(kind: int, who: int, param: int) -> String:
+	var where := "the " + _room_label(param)
+	match kind:
+		1: return "Control: intruder spotted on cam %d!" % who
+		2: return "Control: cam %d feed looks wrong, somebody has tampered with it." % who
+		3: return "Guard %d: I think I see someone near %s!" % [who, where]
+		4: return "Guard %d: heard something near %s, going to check." % [who, where]
+		5: return "Guard %d: lost him! Searching near %s." % [who, where]
+		6: return "Guard %d: someone is hiding near %s, checking the boxes." % [who, where]
+	return "Guard %d: ..." % who
+
+func _room_label(door_id: int) -> String:
+	var n: String = door_rooms.get(door_id, "hallway")
+	return n if n.length() <= 3 else n.to_lower()
+
+# the door nearest to a spot: "near the HR"
+func nearest_door_id(pos: Vector3) -> int:
+	var best := -1
+	var best_d := INF
+	for id in door_rooms:
+		if door_centers.has(id):
+			var d: float = door_centers[id].distance_to(Vector3(pos.x, 0.0, pos.z))
+			if d < best_d:
+				best_d = d
+				best = id
+	return best
 
 func _end_blackout() -> void:
 	if won or lights_on:

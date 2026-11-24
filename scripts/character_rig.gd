@@ -1,0 +1,661 @@
+class_name CharacterRig
+extends Node3D
+# Loads character_teen.glb and animates it in code: no animations are needed in Blender.
+#  - walking: the feet step in alternating arcs, the hands swing the opposite way, the body bobs and squashes
+#  - the head WOBBLES on springs: when he runs it hangs back, when he stops it shoots forward and bounces back upright
+#  - crouching, rolling and lying on the floor (the stances from player.gd)
+# The model faces +Z in the file and Godot's forward is -Z, so the model is turned around inside here.
+#  - crouching only squashes the TORSO and lowers the head; the feet stay where they are
+#  - a roll is a tucked ball: torso squashed, head tucked in, knees and hands pulled in, then it turns over once
+#  - looking up and down: the torso leans forward / back and the head tilts the rest of the way (set 'look_pitch' = the player's head pitch)
+#  - falling (stumble): the pieces DETACH and get their own physics (each is a box with mass, gravity, bounce and friction on the
+#    floor, joined to the torso by loose springs, so arms and legs flop). Standing up, they fly back and reattach.
+# It finds the parts by the names you gave them: Head, Body, Hand_L, Hand_R, Foot_L, Foot_R.
+
+const MODEL_PATH := "res://assets/character_teen.glb"
+const VISIBLE_LAYER := 4          # visibility layer 3: the cameras see him, the Runner's own view doesn't
+
+# --- walking (metres) ---
+const STRIDE_WALK := 1.3          # distance of one full step cycle (both feet) when walking
+const STRIDE_SPRINT := 2.2        # ...and when sprinting
+const STEP_LENGTH := 0.30         # how far a foot swings forward / back
+const STEP_LIFT := 0.14           # how high a foot lifts
+const HAND_SWING := 0.22
+const BODY_BOB := 0.045           # the body hops up and down with the steps
+const SQUASH := 0.04              # squash and stretch of the body with the steps
+const LEAN := 0.14                # radians the body leans forward at full sprint
+
+# --- the wobble: springs. Lower damping = bouncier and goofier ---
+const HEAD_STIFFNESS := 70.0
+const HEAD_DAMPING := 5.0
+const HEAD_KICK := 0.6            # how hard a change of speed kicks the head (rad/s per m/s)
+const HEAD_RUN_LAG := 0.35        # radians the head hangs back at full sprint speed
+const HEAD_MAX := 0.7             # the head never tilts more than this
+const HEAD_SLIDE := 0.05          # how far the head also slides back / forward (metres per m/s of speed change)
+const SPRINT_SPEED := 6.5
+
+const ROLL_TIME := 1.0            # seconds a roll takes. KEEP EQUAL TO ROLL_DISTANCE / ROLL_SPEED in player.gd
+const CROUCH_SCALE := 0.55        # the torso is this tall when crouched (1.0 = standing)
+const TUCK_SCALE := 0.5           # ...and when tucked into a roll
+const TUMBLE_HEIGHT := 0.65       # he rolls around this height
+const ROLL_HOP := 0.12            # the ball hops up this much in the middle of a roll so the big head doesn't scrape the floor
+# --- falling apart (ragdoll) ---
+const RAGDOLL_GRAVITY := 16.0     # a bit stronger than real, so a cartoon fall feels snappy
+const RAGDOLL_STEP := 1.0 / 120.0 # physics step of the pieces
+const PIECE_SHRINK := 0.92        # pieces collide with each other as boxes this much smaller than they look (the model's joints overlap a little)
+const WORLD_MASK := 1             # the pieces collide with walls and furniture on this physics layer
+const GETUP_TIME := 0.7           # seconds the pieces take to fly back and reattach
+const MASSES := {"Body": 3.0, "Head": 2.0, "Hand_L": 0.3, "Hand_R": 0.3, "Foot_L": 0.5, "Foot_R": 0.5}
+const SLACK := {"Body": 0.0, "Head": 0.4, "Hand_L": 0.12, "Hand_R": 0.12, "Foot_L": 0.12, "Foot_R": 0.12}   # how far a piece may drift from its joint before the spring pulls
+const GETUP_DELAY := {"Body": 0.0, "Foot_L": 0.1, "Foot_R": 0.1, "Hand_L": 0.15, "Hand_R": 0.15, "Head": 0.22}
+# measurements of character_teen.glb (metres): the torso mesh runs from -0.075 to 0.6 above the Body node
+const BODY_BOTTOM := 0.075
+const TORSO_DROP := 0.525         # how far the top of the torso (and so the head) drops when the torso is squashed to zero
+const HAND_DROP := 0.2625         # the hands hang at torso height: they drop half as far
+
+var tumble: Node3D                # turns him over (roll, lying down)
+var turn: Node3D                  # the 180 degree turn
+var model: Node3D
+var parts := {}                   # name -> node (feet are wrapped in a pivot)
+var rest := {}                    # name -> rest position
+var crouch_k := 1.0               # torso height factor: 1 standing, CROUCH_SCALE crouched
+var tuck := 0.0                   # 0..1: how far he is curled into a ball (rolling)
+var look_pitch := 0.0             # set from outside: the player's head pitch in radians (negative = looking down)
+var look_s := 0.0                 # ...smoothed
+var look_k := 1.0                 # how much of the looking shows: 0 while rolling or lying
+var ragdoll := false              # the pieces are detached and simulated
+var getting_up := 0.0             # 0 = not; otherwise 0..1 progress of the pieces flying back
+var rb := {}                      # name -> physics state of a piece (see _start_ragdoll)
+var getup_from := {}              # name -> Transform3D (rig space) the pieces started flying back from
+var prev_pose := {}               # name -> Transform3D (rig space) last frame, to give the pieces the speed they had
+var prev_dt := 1.0 / 60.0
+var _acc := 0.0
+var _rest_time := 0.0
+var asleep := false
+var shirt_color := Color(-1, -1, -1)   # r < 0 = not set: keep the colour from the model
+var stance := 0                   # 0 stand, 1 crouch, 2 roll, 3 stumble (same numbers as player.gd)
+var tween: Tween
+
+var last_pos := Vector3.ZERO
+var vel_s := Vector3.ZERO
+var last_fwd := 0.0
+var last_side := 0.0
+var phase := 0.0
+var walk_amount := 0.0
+var time := 0.0
+# springs: [value, velocity]
+var pitch := Vector2.ZERO
+var roll := Vector2.ZERO
+var head_y := Vector2.ZERO
+var head_z := Vector2.ZERO
+var hand_z := Vector2.ZERO
+
+# returns false if the model is missing
+func build() -> bool:
+	if not ResourceLoader.exists(MODEL_PATH):
+		return false
+	var scene := load(MODEL_PATH) as PackedScene
+	if scene == null:
+		return false
+	tumble = Node3D.new()
+	tumble.position = Vector3(0, TUMBLE_HEIGHT, 0)
+	add_child(tumble)
+	turn = Node3D.new()
+	turn.position = Vector3(0, -TUMBLE_HEIGHT, 0)
+	turn.rotation.y = PI
+	tumble.add_child(turn)
+	model = scene.instantiate()
+	turn.add_child(model)
+	_set_layers(model)
+	for n in ["Head", "Body", "Hand_L", "Hand_R"]:
+		parts[n] = model.find_child(n, true, false)
+	for n in ["Foot_L", "Foot_R"]:
+		var foot := model.find_child(n, true, false) as MeshInstance3D
+		if foot != null:
+			parts[n] = _wrap_with_pivot(foot)
+	for n in parts.keys():
+		if parts[n] == null:
+			push_warning("CharacterRig: part %s not found in %s" % [n, MODEL_PATH])
+			parts.erase(n)
+	for n in parts.keys():
+		rest[n] = (parts[n] as Node3D).position
+	last_pos = global_position
+	_apply_shirt()
+	return true
+
+# ---------- shirt colour ----------
+# every character gets its own copy of the shirt material, so changing one shirt doesn't change everybody's
+func set_shirt_color(c: Color) -> void:
+	shirt_color = c
+	_apply_shirt()
+
+func _apply_shirt() -> void:
+	if shirt_color.r < 0.0 or not parts.has("Body"):
+		return
+	var mi := parts["Body"] as MeshInstance3D
+	if mi == null:
+		return
+	var base := mi.get_active_material(0)
+	var m: StandardMaterial3D = (base.duplicate() if base is StandardMaterial3D else StandardMaterial3D.new())
+	m.albedo_color = shirt_color
+	mi.set_surface_override_material(0, m)
+
+func _set_layers(n: Node) -> void:
+	if n is MeshInstance3D:
+		(n as MeshInstance3D).layers = VISIBLE_LAYER
+	for c in n.get_children():
+		_set_layers(c)
+
+# the feet have their origin on the floor at the middle, not at the foot: put a pivot at the middle of the foot so it can tilt
+func _wrap_with_pivot(mi: MeshInstance3D) -> Node3D:
+	var box := mi.get_aabb()
+	var pivot_local := Vector3(box.get_center().x, box.position.y, box.get_center().z)
+	var parent := mi.get_parent()
+	var p := Node3D.new()
+	p.name = mi.name + "_Pivot"
+	p.position = mi.position + pivot_local
+	parent.add_child(p)
+	parent.remove_child(mi)
+	p.add_child(mi)
+	mi.position = -pivot_local
+	return p
+
+# ---------- stances ----------
+func set_stance(st: int) -> void:
+	if st == stance or tumble == null:
+		return
+	var was := stance
+	stance = st
+	if tween != null:
+		tween.kill()
+	tween = create_tween().set_parallel(true)
+	if was == 3 and st != 3:
+		_start_getup()   # the pieces fly back to the body and reattach
+	match st:
+		0, 1:
+			tumble.rotation.x = 0.0   # (a finished roll is a whole turn: the same as upright)
+			tween.tween_property(self, "crouch_k", 1.0 if st == 0 else CROUCH_SCALE, 0.15)
+			tween.tween_property(self, "tuck", 0.0, 0.15)
+			tween.tween_property(tumble, "position:y", TUMBLE_HEIGHT, 0.15)
+		2:   # a tucked forward roll: curl up, then turn over once (forward is -Z here, so the top turns towards -Z: negative rotation about X)
+			tumble.rotation.x = 0.0
+			tween.tween_property(self, "tuck", 1.0, 0.12)
+			tween.tween_property(tumble, "rotation:x", -TAU, ROLL_TIME).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+			tween.tween_method(func(v: float): tumble.position.y = TUMBLE_HEIGHT + sin(v * PI) * ROLL_HOP, 0.0, 1.0, ROLL_TIME)
+		3:   # fall: the pieces come off and fall on their own
+			_start_ragdoll()
+			tumble.rotation.x = 0.0
+			tumble.position.y = TUMBLE_HEIGHT
+			tween.tween_property(self, "crouch_k", 1.0, 0.15)
+			tween.tween_property(self, "tuck", 0.0, 0.15)
+
+# ---------- falling apart: a small physics simulation ----------
+# Every piece is a box (taken from its mesh) with a mass. The simulation runs in the rig's own space (y up, the floor at y = 0), so
+# it doesn't matter how the character is turned or where he is. Pieces collide with the floor (all 8 corners, with bounce and friction)
+# and are tied to the torso by springs at the joints, with some slack, so they flop but can't wander off.
+
+# the box of a piece in the piece's own space: [centre, half size]
+func _part_box(n: String) -> Array:
+	var node := parts[n] as Node3D
+	var mi: MeshInstance3D = node as MeshInstance3D
+	var off := Vector3.ZERO
+	if mi == null:   # a foot: the pivot wraps the mesh
+		mi = node.get_child(0) as MeshInstance3D
+		off = mi.position
+	var box := mi.get_aabb()
+	return [off + box.get_center(), box.size * 0.5]
+
+func _start_ragdoll() -> void:
+	rb.clear()
+	getting_up = 0.0
+	asleep = false
+	_acc = 0.0
+	_rest_time = 0.0
+	var inv := global_transform.affine_inverse()
+	for n in parts.keys():
+		var node := parts[n] as Node3D
+		var xf: Transform3D = inv * node.global_transform
+		var box := _part_box(n)
+		var sc := xf.basis.get_scale().abs()
+		var rot := xf.basis.orthonormalized()
+		var c: Vector3 = box[0]
+		var h: Vector3 = box[1]
+		var m: float = MASSES[n]
+		var b := {"rot": rot, "scale": sc, "c": c, "h": h, "m": m, "n": n}
+		b["pos"] = xf.origin + rot * (c * sc)
+		# the speed it had a moment ago (so a tumbling roll carries on tumbling as he falls)
+		var v := Vector3.ZERO
+		var w := Vector3.ZERO
+		if prev_pose.has(n):
+			var pxf: Transform3D = prev_pose[n]
+			var psc := pxf.basis.get_scale().abs()
+			var prot := pxf.basis.orthonormalized()
+			var ppos := pxf.origin + prot * (c * psc)
+			v = (b["pos"] - ppos) / prev_dt
+			var q := (rot * prot.inverse()).get_rotation_quaternion()
+			var ang := q.get_angle()
+			if ang > PI:
+				ang -= TAU
+			if absf(ang) > 1e-4:
+				w = q.get_axis() * ang / prev_dt
+		b["v"] = v.limit_length(10.0)
+		b["w"] = w.limit_length(14.0)
+		rb[n] = b
+	ragdoll = true
+
+func _inv_inertia(b: Dictionary) -> Basis:
+	var h: Vector3 = b["h"] * b["scale"]
+	var m: float = b["m"]
+	var inertia := Vector3(h.y * h.y + h.z * h.z, h.x * h.x + h.z * h.z, h.x * h.x + h.y * h.y) * (m / 3.0)
+	var rot: Basis = b["rot"]
+	return rot * Basis.from_scale(Vector3(1.0 / inertia.x, 1.0 / inertia.y, 1.0 / inertia.z)) * rot.transposed()
+
+# offset from the piece's centre of mass to a point given in the piece's own space
+func _rel(b: Dictionary, local_point: Vector3) -> Vector3:
+	var rot: Basis = b["rot"]
+	return rot * ((local_point - b["c"]) * b["scale"])
+
+func _push(b: Dictionary, impulse: Vector3, r: Vector3, iinv: Basis) -> void:
+	b["v"] += impulse / b["m"]
+	b["w"] += iinv * r.cross(impulse)
+
+func _ragdoll_step(dt: float) -> void:
+	var torso: Dictionary = rb["Body"]
+	# the torso unfolds from the tuck while it falls
+	torso["scale"] = (torso["scale"] as Vector3).lerp(Vector3.ONE, minf(dt * 10.0, 1.0))
+	for n in rb:
+		var b: Dictionary = rb[n]
+		b["v"] += Vector3(0.0, -RAGDOLL_GRAVITY * dt, 0.0)
+	# joints: springs between the torso and every other piece (they only pull once the piece is further than its slack away)
+	var ti := _inv_inertia(torso)
+	for n in rb:
+		if n == "Body":
+			continue
+		var b: Dictionary = rb[n]
+		var bi := _inv_inertia(b)
+		var rt := _rel(torso, rest[n] - rest["Body"])
+		var rl := _rel(b, Vector3.ZERO)
+		var delta: Vector3 = (b["pos"] + rl) - (torso["pos"] + rt)
+		var dist := delta.length()
+		var slack: float = SLACK[n]
+		if dist > slack and dist > 0.0001:
+			var dir := delta / dist
+			var m: float = b["m"]
+			var k := 600.0 * m
+			var cdamp := 2.0 * sqrt(k * m) * 0.5
+			var va: Vector3 = b["v"] + (b["w"] as Vector3).cross(rl)
+			var vt: Vector3 = torso["v"] + (torso["w"] as Vector3).cross(rt)
+			var f := -dir * (k * (dist - slack) + cdamp * (va - vt).dot(dir))
+			_push(b, f * dt, rl, bi)
+			_push(torso, -f * dt, rt, ti)
+	# the pieces bump into each other instead of passing through (the head is a big cube: nothing may end up inside it)
+	var names := rb.keys()
+	for i in names.size():
+		for j in range(i + 1, names.size()):
+			_piece_collide(rb[names[i]], rb[names[j]])
+	# move, and collide with the floor
+	for n in rb:
+		var b: Dictionary = rb[n]
+		var w: Vector3 = b["w"]
+		var rot: Basis = b["rot"]
+		b["pos"] += b["v"] * dt
+		if w.length() > 1e-6:
+			rot = (Basis(w.normalized(), w.length() * dt) * rot).orthonormalized()
+			b["rot"] = rot
+		b["w"] = w * maxf(0.0, 1.0 - 2.5 * dt)   # a little air resistance on the spinning
+		var h: Vector3 = b["h"] * b["scale"]
+		var iinv := _inv_inertia(b)
+		var deepest := 0.0
+		for pass_i in 2:
+			for sx in [-1.0, 1.0]:
+				for sy in [-1.0, 1.0]:
+					for sz in [-1.0, 1.0]:
+						var r: Vector3 = rot * Vector3(sx * h.x, sy * h.y, sz * h.z)
+						var py: float = b["pos"].y + r.y
+						if pass_i == 0:
+							deepest = maxf(deepest, -py)
+						if py >= 0.0:
+							continue
+						var vc: Vector3 = b["v"] + (b["w"] as Vector3).cross(r)
+						if vc.y >= 0.0:
+							continue
+						var e := 0.3 if vc.y < -2.0 else 0.0   # only real impacts bounce
+						var rxn := r.cross(Vector3.UP)
+						var mass: float = b["m"]
+						var kn: float = 1.0 / mass + (iinv * rxn).cross(r).y
+						var j: float = -(1.0 + e) * vc.y / kn
+						_push(b, Vector3.UP * j, r, iinv)
+						# friction along the floor
+						vc = b["v"] + (b["w"] as Vector3).cross(r)
+						var vt := Vector3(vc.x, 0.0, vc.z)
+						if vt.length() > 1e-4:
+							var tdir := vt.normalized()
+							var rxt := r.cross(tdir)
+							var kt: float = 1.0 / mass + (iinv * rxt).cross(r).dot(tdir)
+							var jt := minf(vt.length() / kt, 0.8 * j)
+							_push(b, -tdir * jt, r, iinv)
+		if deepest > 0.0:
+			b["pos"].y += deepest   # lift out of the floor
+		_collide_world(b, iinv)
+
+# two boxes (separating-axis test): returns {} when apart, otherwise {n: normal from a to b, depth, points: where they touch}
+func _box_overlap(a: Dictionary, b: Dictionary) -> Dictionary:
+	var ha: Vector3 = (a["h"] as Vector3) * (a["scale"] as Vector3) * PIECE_SHRINK
+	var hb: Vector3 = (b["h"] as Vector3) * (b["scale"] as Vector3) * PIECE_SHRINK
+	var rot_a: Basis = a["rot"]
+	var rot_b: Basis = b["rot"]
+	var pa: Vector3 = a["pos"]
+	var pb: Vector3 = b["pos"]
+	var t := pb - pa
+	if t.length() > ha.length() + hb.length():
+		return {}
+	var ax := [rot_a.x, rot_a.y, rot_a.z]
+	var bx := [rot_b.x, rot_b.y, rot_b.z]
+	var best := INF
+	var best_n := Vector3.UP
+	var best_depth := 0.0
+	var candidates: Array = []
+	for i in 3:
+		candidates.append([ax[i], false])
+		candidates.append([bx[i], false])
+	for i in 3:
+		for j in 3:
+			var c: Vector3 = (ax[i] as Vector3).cross(bx[j])
+			if c.length() > 0.001:
+				candidates.append([c.normalized(), true])
+	for cand in candidates:
+		var l: Vector3 = cand[0]
+		var ra := absf((ax[0] as Vector3).dot(l)) * ha.x + absf((ax[1] as Vector3).dot(l)) * ha.y + absf((ax[2] as Vector3).dot(l)) * ha.z
+		var rb := absf((bx[0] as Vector3).dot(l)) * hb.x + absf((bx[1] as Vector3).dot(l)) * hb.y + absf((bx[2] as Vector3).dot(l)) * hb.z
+		var dist := t.dot(l)
+		var overlap := ra + rb - absf(dist)
+		if overlap <= 0.0:
+			return {}   # a gap along this axis: they don't touch
+		var score := overlap * (1.15 if cand[1] else 1.0) + (0.01 if cand[1] else 0.0)   # (face axes win ties over edge axes)
+		if score < best:
+			best = score
+			best_depth = overlap
+			best_n = l if dist >= 0.0 else -l
+	# contact points: the corners of one box that are inside the other
+	var points: Array = []
+	for pass_i in 2:
+		var me_h := hb if pass_i == 0 else ha
+		var me_rot := rot_b if pass_i == 0 else rot_a
+		var me_pos := pb if pass_i == 0 else pa
+		var other_h := ha if pass_i == 0 else hb
+		var other_rot := rot_a if pass_i == 0 else rot_b
+		var other_pos := pa if pass_i == 0 else pb
+		for sx in [-1.0, 1.0]:
+			for sy in [-1.0, 1.0]:
+				for sz in [-1.0, 1.0]:
+					var corner: Vector3 = me_pos + me_rot * Vector3(sx * me_h.x, sy * me_h.y, sz * me_h.z)
+					var local: Vector3 = other_rot.transposed() * (corner - other_pos)
+					if absf(local.x) <= other_h.x and absf(local.y) <= other_h.y and absf(local.z) <= other_h.z:
+						points.append(corner)
+	if points.is_empty():   # edge against edge: no corner is inside, use the middle of the overlap
+		points.append(pa + t * 0.5)
+	return {"n": best_n, "depth": best_depth, "points": points}
+
+func _piece_collide(a: Dictionary, b: Dictionary) -> void:
+	var hit := _box_overlap(a, b)
+	if hit.is_empty():
+		return
+	var n: Vector3 = hit["n"]
+	var depth: float = hit["depth"]
+	var points: Array = hit["points"]
+	var ma: float = a["m"]
+	var mb: float = b["m"]
+	var ia := _inv_inertia(a)
+	var ib := _inv_inertia(b)
+	var share := 1.0 / points.size()
+	for point in points:
+		var ra: Vector3 = point - (a["pos"] as Vector3)
+		var rb: Vector3 = point - (b["pos"] as Vector3)
+		var vrel: Vector3 = (b["v"] + (b["w"] as Vector3).cross(rb)) - (a["v"] + (a["w"] as Vector3).cross(ra))
+		var vn := vrel.dot(n)
+		if vn >= 0.0:
+			continue   # already moving apart
+		var e := 0.25 if vn < -2.0 else 0.0
+		var kn: float = 1.0 / ma + 1.0 / mb + (ia * ra.cross(n)).cross(ra).dot(n) + (ib * rb.cross(n)).cross(rb).dot(n)
+		var j: float = -(1.0 + e) * vn / kn * share
+		_push(b, n * j, rb, ib)
+		_push(a, -n * j, ra, ia)
+		# friction
+		vrel = (b["v"] + (b["w"] as Vector3).cross(rb)) - (a["v"] + (a["w"] as Vector3).cross(ra))
+		var vt := vrel - n * vrel.dot(n)
+		if vt.length() > 1e-4:
+			var tdir := vt.normalized()
+			var kt: float = 1.0 / ma + 1.0 / mb + (ia * ra.cross(tdir)).cross(ra).dot(tdir) + (ib * rb.cross(tdir)).cross(rb).dot(tdir)
+			var jt := minf(vt.length() / kt * share, 0.5 * j)
+			_push(b, -tdir * jt, rb, ib)
+			_push(a, tdir * jt, ra, ia)
+	# slowly move them apart (a piece that starts inside another, like the tucked-in head, eases out instead of popping)
+	if depth > 0.002:
+		var d := minf(0.02, depth * 0.3)
+		a["pos"] -= n * d * mb / (ma + mb)
+		b["pos"] += n * d * ma / (ma + mb)
+
+# walls and furniture: ask the physics world where this piece's box overlaps something, and push it out (with a bounce and friction).
+# Floors are left to the floor plane above, so a piece resting on the floor doesn't get handled twice.
+func _collide_world(b: Dictionary, iinv: Basis) -> void:
+	if not is_inside_tree():
+		return
+	var space := get_world_3d().direct_space_state
+	if space == null:
+		return
+	if not b.has("shape"):
+		b["shape"] = BoxShape3D.new()
+	var shape: BoxShape3D = b["shape"]
+	var rot: Basis = b["rot"]
+	shape.size = (b["h"] as Vector3) * (b["scale"] as Vector3) * 2.0
+	var params := PhysicsShapeQueryParameters3D.new()
+	params.shape = shape
+	params.transform = global_transform * Transform3D(rot, b["pos"])
+	params.collision_mask = WORLD_MASK
+	params.margin = 0.0
+	var par := get_parent()
+	if par is CollisionObject3D:
+		params.exclude = [(par as CollisionObject3D).get_rid()]
+	var res := space.collide_shape(params, 24)
+	if res.size() < 2:
+		return
+	var to_rig := global_transform.affine_inverse()
+	var mass: float = b["m"]
+	var push := Vector3.ZERO
+	var deepest := 0.0
+	for i in range(0, res.size() - 1, 2):
+		var pa: Vector3 = res[i]        # the deepest point of this piece inside the other thing
+		var pb: Vector3 = res[i + 1]    # the matching point on the other thing's surface
+		var d := pb - pa
+		var depth := d.length()
+		if depth < 0.0005:
+			continue
+		var n: Vector3 = (global_transform.basis.inverse() * (d / depth)).normalized()   # the way to move the piece to get out
+		if n.y > 0.85:
+			continue
+		if depth > deepest:
+			deepest = depth
+			push = n * depth
+		var r: Vector3 = (to_rig * pa) - (b["pos"] as Vector3)
+		var vc: Vector3 = b["v"] + (b["w"] as Vector3).cross(r)
+		var vn := vc.dot(n)
+		if vn >= 0.0:
+			continue
+		var e := 0.25 if vn < -2.0 else 0.0
+		var kn: float = 1.0 / mass + (iinv * r.cross(n)).cross(r).dot(n)
+		var j: float = -(1.0 + e) * vn / kn
+		_push(b, n * j, r, iinv)
+		vc = b["v"] + (b["w"] as Vector3).cross(r)
+		var vt := vc - n * vc.dot(n)
+		if vt.length() > 1e-4:
+			var tdir := vt.normalized()
+			var kt: float = 1.0 / mass + (iinv * r.cross(tdir)).cross(r).dot(tdir)
+			var jt := minf(vt.length() / kt, 0.6 * j)
+			_push(b, -tdir * jt, r, iinv)
+	if deepest > 0.0:
+		b["pos"] += push.limit_length(0.1)   # out of the wall (a bit at a time, so it doesn't pop)
+
+# the simulation runs in the physics step, because it asks the physics world about walls
+func _physics_process(delta: float) -> void:
+	if not ragdoll or asleep or tumble == null:
+		return
+	var n := maxi(1, roundi(delta / RAGDOLL_STEP))
+	for i in n:
+		_ragdoll_step(delta / n)
+	var still := true
+	for k in rb:
+		if (rb[k]["v"] as Vector3).length() > 0.3 or (rb[k]["w"] as Vector3).length() > 1.2:
+			still = false
+	_rest_time = _rest_time + delta if still else 0.0
+	if _rest_time > 0.4:
+		asleep = true   # lying still: stop calculating
+
+func _ragdoll_apply() -> void:
+	for n in rb:
+		var b: Dictionary = rb[n]
+		var rot: Basis = b["rot"]
+		var origin: Vector3 = b["pos"] - rot * (b["c"] * b["scale"])
+		(parts[n] as Node3D).global_transform = global_transform * Transform3D(rot * Basis.from_scale(b["scale"]), origin)
+
+func _start_getup() -> void:
+	getup_from.clear()
+	for n in rb:
+		var b: Dictionary = rb[n]
+		var rot: Basis = b["rot"]
+		getup_from[n] = Transform3D(rot * Basis.from_scale(b["scale"]), b["pos"] - rot * (b["c"] * b["scale"]))
+	ragdoll = false
+	getting_up = 0.0001
+
+# the pieces fly back to where the normal animation wants them, torso first and head last
+func _getup_apply(delta: float) -> void:
+	getting_up += delta / GETUP_TIME
+	var inv := global_transform.affine_inverse()
+	for n in getup_from:
+		var from: Transform3D = getup_from[n]
+		var node := parts[n] as Node3D
+		var target: Transform3D = inv * node.global_transform   # (the normal pose, as set a moment ago)
+		var d: float = GETUP_DELAY[n]
+		var e := smoothstep(0.0, 1.0, clampf((getting_up - d) / (1.0 - 0.25), 0.0, 1.0))
+		var q := from.basis.orthonormalized().get_rotation_quaternion().slerp(target.basis.orthonormalized().get_rotation_quaternion(), e)
+		var sc := from.basis.get_scale().lerp(target.basis.get_scale(), e)
+		var origin := from.origin.lerp(target.origin, e) + Vector3.UP * sin(e * PI) * 0.25
+		node.global_transform = global_transform * Transform3D(Basis(q) * Basis.from_scale(sc), origin)
+	if getting_up >= 1.25:
+		getting_up = 0.0
+		getup_from.clear()
+
+# ---------- the walk and the wobble ----------
+func _process(delta: float) -> void:
+	if tumble == null or parts.size() < 6 or not is_visible_in_tree():
+		last_pos = global_position
+		return
+	delta = clampf(delta, 0.0001, 1.0 / 30.0)
+	time += delta
+	var vel := (global_position - last_pos) / delta
+	last_pos = global_position
+	if vel.length() > 30.0:
+		vel = Vector3.ZERO   # a jump (he climbed into a box, or just spawned), not running
+	vel.y = 0.0
+	vel_s = vel_s.lerp(vel, 1.0 - exp(-25.0 * delta))
+	var local := global_transform.basis.orthonormalized().inverse() * vel_s
+	var fwd := -local.z            # positive = moving the way he faces
+	var side := -local.x           # positive = towards the character's own +X side
+	var d_fwd := fwd - last_fwd
+	var d_side := side - last_side
+	last_fwd = fwd
+	last_side = side
+	var speed := Vector2(local.x, local.z).length()
+
+	# walk cycle
+	var stride := lerpf(STRIDE_WALK, STRIDE_SPRINT, clampf((speed - 2.0) / 4.5, 0.0, 1.0))
+	if speed > 0.15 and stance < 2:
+		phase += speed * delta / stride * TAU
+		walk_amount = move_toward(walk_amount, 1.0, delta * 8.0)
+	else:
+		walk_amount = move_toward(walk_amount, 0.0, delta * 8.0)
+	var k := clampf(speed / 4.0, 0.5, 1.3) * walk_amount
+	scale = Vector3.ONE   # crouching doesn't squash the whole character any more, only the torso (below)
+	var tk := lerpf(crouch_k, TUCK_SCALE, tuck)   # how tall the torso is right now (1 = standing)
+	var squish := 1.0 - tk
+
+	# looking up / down: the torso leans (forward = looking down, back = looking up) and the head tilts the rest of the way
+	look_s = lerpf(look_s, look_pitch, 1.0 - exp(-14.0 * delta))
+	look_k = move_toward(look_k, 1.0 if stance < 2 else 0.0, delta * 6.0)
+	var look_down := -look_s * look_k   # the model faces +Z, so "nod forward" is a positive turn about X here
+	var look_lean := clampf(look_down * 0.5, -0.3, 0.55)
+	var look_head := clampf(look_down - look_lean, -0.9, 0.9)
+	var body_pivot: Vector3 = rest["Body"] + Vector3(0.0, BODY_BOTTOM * squish, 0.0)
+
+	# feet: alternating arcs (they stay on the floor when crouching); when rolling the knees are pulled up
+	for i in 2:
+		var n := "Foot_L" if i == 0 else "Foot_R"
+		if not parts.has(n):
+			continue
+		var p := phase + i * PI
+		var out := signf(rest[n].x)
+		var pos: Vector3 = rest[n] + Vector3(0.0, maxf(0.0, cos(p)) * STEP_LIFT * k, sin(p) * STEP_LENGTH * k)
+		var rot_x := -cos(p) * 0.35 * k
+		var rot_z := 0.0
+		pos += Vector3(-out * 0.06, 0.32, 0.14) * tuck
+		rot_x += 0.5 * tuck
+		(parts[n] as Node3D).position = pos
+		(parts[n] as Node3D).rotation = Vector3(rot_x, 0.0, rot_z)
+
+	# hands: swing opposite to the feet, trail behind when he speeds up; they drop with the torso, and hug the knees when rolling
+	hand_z = _spring(hand_z, 0.0, 90.0, 6.0, delta, -d_fwd * 0.05)
+	for i in 2:
+		var n := "Hand_L" if i == 0 else "Hand_R"
+		if not parts.has(n):
+			continue
+		var p := phase + i * PI
+		var out := signf(rest[n].x)
+		var pos: Vector3 = rest[n] + Vector3(out * 0.03 * k, sin(2.0 * p) * 0.02 * k, -sin(p) * HAND_SWING * k + hand_z.x)
+		pos.y -= HAND_DROP * squish
+		pos += Vector3(-out * 0.12, -0.08, 0.26) * tuck
+		pos = body_pivot + Basis(Vector3.RIGHT, look_lean) * (pos - body_pivot)   # the arms hang from the leaning torso
+		(parts[n] as Node3D).rotation = Vector3.ZERO   # (they must come back out of the fall's rotation)
+		(parts[n] as Node3D).position = pos
+
+	# body: hop, squash and stretch, lean, breathing. Crouching / tucking squashes ONLY this (the torso), keeping its bottom where it was.
+	var bob := absf(cos(phase)) * BODY_BOB * k
+	var s := SQUASH * cos(2.0 * phase) * k + 0.015 * sin(time * 2.2) * (1.0 - walk_amount)
+	var lean := LEAN * clampf(fwd / SPRINT_SPEED, -0.3, 1.0)
+	var wide := 1.0 + squish * 0.2   # a squashed torso gets a bit wider
+	(parts["Body"] as Node3D).position = rest["Body"] + Vector3(0.0, bob + BODY_BOTTOM * squish, 0.0)
+	var lean_all := lean + look_lean
+	(parts["Body"] as Node3D).rotation = Vector3(lean_all, 0.0, 0.0)   # the whole rotation, so the torso comes back upright after a fall
+	(parts["Body"] as Node3D).scale = Vector3((1.0 - s * 0.5) * wide, tk * (1.0 + s), (1.0 - s * 0.5) * wide)
+
+	# head: springs (the wobble). It sits lower on the squashed torso; tucked, it is pushed down and the chin goes to the chest.
+	var head := parts["Head"] as Node3D
+	var run := clampf(fwd / SPRINT_SPEED, -0.5, 1.0)
+	var nod := sin(2.0 * phase) * 0.06 * k
+	# speeding up throws the head back, stopping throws it forward, then it bounces back upright
+	pitch = _spring(pitch, -run * HEAD_RUN_LAG + nod, HEAD_STIFFNESS, HEAD_DAMPING, delta, -d_fwd * HEAD_KICK)
+	roll = _spring(roll, 0.0, HEAD_STIFFNESS, HEAD_DAMPING, delta, d_side * HEAD_KICK)
+	head_y = _spring(head_y, bob, 120.0, 7.0, delta, 0.0)           # the head bounces a little behind the body
+	head_z = _spring(head_z, 0.0, 80.0, 5.0, delta, -d_fwd * HEAD_SLIDE * 8.0)
+	pitch.x = clampf(pitch.x, -HEAD_MAX, HEAD_MAX)
+	roll.x = clampf(roll.x, -HEAD_MAX, HEAD_MAX)
+	head.rotation = Vector3(pitch.x + 0.5 * tuck + look_lean + look_head, 0.0, roll.x)
+	head.position = rest["Head"] + Vector3(0.0, head_y.x - TORSO_DROP * squish - 0.12 * tuck + 0.55 * (cos(lean_all) - 1.0), sin(lean_all) * 0.55 + clampf(head_z.x, -0.15, 0.15) + 0.1 * tuck)
+
+	# the pieces have come off: the simulation (see _physics_process) decides where they are
+	if ragdoll:
+		_ragdoll_apply()
+		return
+	if getting_up > 0.0:
+		_getup_apply(delta)
+	# remember where everything is, to give the pieces this speed if he falls next frame
+	var inv := global_transform.affine_inverse()
+	for n in parts.keys():
+		prev_pose[n] = inv * (parts[n] as Node3D).global_transform
+	prev_dt = delta
+
+# one step of a spring: returns [value, velocity]. 'kick' is an instant push of the velocity (a change of speed).
+func _spring(st: Vector2, target: float, stiffness: float, damping: float, delta: float, kick := 0.0) -> Vector2:
+	st.y += kick
+	var a := -stiffness * (st.x - target) - damping * st.y
+	st.y += a * delta
+	st.x += st.y * delta
+	return st

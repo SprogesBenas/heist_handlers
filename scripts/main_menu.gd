@@ -89,7 +89,8 @@ func _ready() -> void:
 	if Net.is_online():
 		_show_lobby()
 	else:
-		_show_menu("")
+		_show_menu(Net.menu_message)
+		Net.menu_message = ""
 
 func _label(text: String, size: int) -> Label:
 	var l := Label.new()
@@ -109,19 +110,9 @@ func _show_menu(msg: String) -> void:
 	lobby_box.visible = false
 	status.text = msg
 
+# hosting or joining worked: everybody goes to the waiting room (scripts/waiting_room.gd)
 func _show_lobby() -> void:
-	menu_box.visible = false
-	lobby_box.visible = true
-	status.text = ""
-	var is_steam: bool = Net.lobby_id != 0
-	code_label.visible = is_steam
-	copy_btn.visible = is_steam
-	code_label.text = "Lobby code: %d" % Net.lobby_id
-	roles_btn.visible = multiplayer.is_server()
-	level_pick.visible = multiplayer.is_server()
-	level_label.visible = not multiplayer.is_server()
-	start_btn.visible = multiplayer.is_server()
-	_refresh()
+	get_tree().change_scene_to_file("res://scenes/waiting_room.tscn")
 
 func _on_host_steam() -> void:
 	status.text = "Creating Steam lobby..."

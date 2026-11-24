@@ -25,6 +25,7 @@ const CATCH_DIST := 1.3
 const LOOK_TIME := 2.5
 const PULL_DIST := 1.7          # how close he gets to a hiding box before he pulls the Runner out
 const PULL_TIME := 0.8          # seconds he spends pulling the Runner out of the box
+const EYE_HEIGHT := 2.0         # where his eyes are (the model is 1.5x the Runner: his head is about 2 m up)
 
 var authority := true
 var guard_id := 0               # which guard this is (his number in the level's GUARD_ROUTES)
@@ -45,6 +46,8 @@ var last_known := Vector3.ZERO
 var target_yaw := 0.0
 var net_pos := Vector3.ZERO
 var net_yaw := 0.0
+var net_state := 0              # his State as the host sent it (for the animations on the other players' screens)
+var rig: GuardRig = null
 var arrest_pos := Vector3.ZERO  # the box he saw the Runner hide in
 var arrest_timer := 0.0
 var heard_sprint := false       # already alarmed by this sprint?
@@ -62,26 +65,30 @@ func setup(b: Node, m: Array, doors: Dictionary, wps: Array, is_auth: bool, id :
 	waypoints = wps
 	authority = is_auth
 
-	var body_mat := StandardMaterial3D.new()
-	body_mat.albedo_color = Color(0.1, 0.15, 0.4)
-	var cap := CapsuleMesh.new()
-	cap.radius = 0.35
-	cap.height = 1.8
-	cap.material = body_mat
-	var body := MeshInstance3D.new()
-	body.mesh = cap
-	body.position.y = 0.9
-	add_child(body)
-
-	var eye_mat := StandardMaterial3D.new()
-	eye_mat.albedo_color = Color(0.9, 0.1, 0.1)
-	var box := BoxMesh.new()
-	box.size = Vector3(0.3, 0.12, 0.2)
-	box.material = eye_mat
-	var eye := MeshInstance3D.new()
-	eye.mesh = box
-	eye.position = Vector3(0, 1.55, -0.3)
-	add_child(eye)
+	rig = GuardRig.new()
+	add_child(rig)
+	if not rig.build():   # the model is missing: the old capsule with a red box on the front (his face), so the game still works
+		rig.queue_free()
+		rig = null
+		var body_mat := StandardMaterial3D.new()
+		body_mat.albedo_color = Color(0.1, 0.15, 0.4)
+		var cap := CapsuleMesh.new()
+		cap.radius = 0.35
+		cap.height = 1.8
+		cap.material = body_mat
+		var body := MeshInstance3D.new()
+		body.mesh = cap
+		body.position.y = 0.9
+		add_child(body)
+		var eye_mat := StandardMaterial3D.new()
+		eye_mat.albedo_color = Color(0.9, 0.1, 0.1)
+		var box := BoxMesh.new()
+		box.size = Vector3(0.3, 0.12, 0.2)
+		box.material = eye_mat
+		var eye := MeshInstance3D.new()
+		eye.mesh = box
+		eye.position = Vector3(0, 1.55, -0.3)
+		add_child(eye)
 
 	position = _cell_pos(waypoints[0])
 	net_pos = position
@@ -91,9 +98,10 @@ func setup(b: Node, m: Array, doors: Dictionary, wps: Array, is_auth: bool, id :
 		wp_index = 0
 		_set_patrol_path()
 
-func set_net_state(pos: Vector3, yaw: float) -> void:
+func set_net_state(pos: Vector3, yaw: float, state_id := 0) -> void:
 	net_pos = pos
 	net_yaw = yaw
+	net_state = state_id
 
 # ---------- called from the building ----------
 # returns true if he heard it (the building adds the alarm point once, however many guards heard)
@@ -108,6 +116,7 @@ func hear(pos: Vector3) -> bool:
 		arrest(building.nearest_box_pos(pos))   # the noise came from inside a box: he knows where
 	else:
 		investigate(pos)
+		building.radio(4, guard_id + 1, building.nearest_door_id(pos))   # "heard something near ..."
 	return true
 
 # is he busy with the Runner already (chasing or arresting)?
@@ -132,6 +141,7 @@ func sees_runner_now() -> bool:
 func arrest(box_pos: Vector3) -> void:
 	if not authority or state == State.ARREST:
 		return
+	building.radio(6, guard_id + 1, building.nearest_door_id(box_pos))   # "somebody is hiding"
 	state = State.ARREST
 	arrest_pos = box_pos
 	arrest_timer = 0.0
@@ -145,11 +155,13 @@ func _process(delta: float) -> void:
 		_send_timer += delta
 		if _send_timer >= 1.0 / 15.0:
 			_send_timer = 0.0
-			Net.send_guard(guard_id, global_position, rotation.y)
+			Net.send_guard(guard_id, global_position, rotation.y, int(state))
 	else:
 		var t := clampf(delta * 15.0, 0.0, 1.0)
 		global_position = global_position.lerp(net_pos, t)
 		rotation.y = lerp_angle(rotation.y, net_yaw, t)
+	if rig != null:
+		rig.set_mode(int(state) if authority else net_state)   # (the animations follow what he is doing)
 
 func _physics_process(delta: float) -> void:
 	if not authority or building == null or building.won:
@@ -225,6 +237,7 @@ func _physics_process(delta: float) -> void:
 			if not building.runner_hidden and global_position.distance_to(rp) < CATCH_DIST:
 				building.on_runner_caught()
 			elif lost_time > 4.0:
+				building.radio(5, guard_id + 1, building.nearest_door_id(last_known))   # "lost him"
 				investigate(last_known)
 		State.ARREST:
 			if not building.runner_hidden:
@@ -285,6 +298,7 @@ func _listen_for_sprint(delta: float, rp: Vector3) -> void:
 		investigate(rp)
 
 func _start_chase() -> void:
+	building.radio(3, guard_id + 1, building.nearest_door_id(building.runner_pos))   # "I see someone near ..."
 	building.add_alarm(2)
 	state = State.CHASE
 	repath_timer = 0.0
@@ -351,7 +365,7 @@ func _find_rooms() -> void:
 func _visibility(runner_pos: Vector3, light_on: bool, ignore_hidden := false) -> float:
 	if building.runner_hidden and not ignore_hidden:
 		return 0.0   # hiding in a box
-	var eye := global_position + Vector3(0, 1.6, 0)
+	var eye := global_position + Vector3(0, EYE_HEIGHT, 0)
 	var target := runner_pos + Vector3(0, 1.2, 0)
 	var to := target - eye
 	var dist := to.length()
@@ -408,6 +422,8 @@ func _follow_path(delta: float, speed: float) -> bool:
 	var next: Vector2i = path[0]
 	if door_cells.has(next):
 		var door = door_cells[next]
+		if door.hold_left > 0.0:
+			return false   # the Hacker is holding this door shut: wait for it
 		if not door.is_open:
 			door.interact(global_position, true)   # guards have keys
 	var target := _cell_pos(next)

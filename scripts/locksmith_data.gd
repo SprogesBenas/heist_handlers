@@ -20,6 +20,9 @@ const DAYS := ["Mon", "Tue", "Wed", "Thu", "Fri"]
 const ORDINALS := ["first", "second", "third", "fourth"]
 const FALLBACK_NAMES := ["Linda", "Pete", "Dave", "Sandra", "Kevin", "Brenda", "Gary", "Tamika"]
 const MAX_CLUES_PER_DOOR := 6
+const SURNAMES := ["Hartley", "Okafor", "Lindqvist", "Novak", "Duarte", "Whitaker", "Brandt", "Castellano", "Moreau", "Tanaka"]
+const PHONE_COUNT := 3          # how many rooms have a phone the Hacker can ring
+const NOISE_PER_DOOR := 3       # filler files per door that mention the room but give no digits, so searching a room name finds more than clues
 const MIN_DIGITS_BY_ROOM := 3   # searching a room name in the files must turn up at least this many digits of its code
 const FULL_CODE_CHANCE := 0.5   # chance that one door per heist gets a file with its whole code (needs 3+ doors)
 const DEFAULT_APPS := [
@@ -35,6 +38,8 @@ var worn := {}       # door id -> [4, 5, 8]   the digits whose keys are worn out
 var rooms := {}
 var colors := {}     # door id -> plaque colour (filled in by the building)
 var partial := {}    # door id -> "4__8"      what the Runner's notebook shows when nobody plays the Locksmith
+var reserved_people := {}   # names of the phone owners
+var phones: Array = []   # [{"number": "555-0142", "room": door id, "person": "Mary"}]  the Hacker knows the numbers, not the rooms
 var plans := {}      # door id -> the pieces of the code the files give away (kept for testing)
 var order: Array = []
 var docs: Array = []
@@ -85,6 +90,8 @@ func _make_docs(rng: RandomNumberGenerator, level: Dictionary, used: Dictionary)
 	for a in apps:
 		app_ids.append(a["id"])
 
+	_make_phones(rng, people_pool, app_ids)   # first, so the people who own a phone are not used as "someone else" in other files
+
 	var full_id := -1
 	if order.size() >= 3 and rng.randf() < FULL_CODE_CHANCE:
 		full_id = order[rng.randi_range(0, order.size() - 1)]
@@ -99,6 +106,18 @@ func _make_docs(rng: RandomNumberGenerator, level: Dictionary, used: Dictionary)
 			vars["d"] = c.get("d", "")
 			vars["ord"] = ORDINALS[c["p"]] if c.has("p") else ""
 			_add_doc(CLUE_TEXT[c["k"]], app_ids, vars, rng)
+
+	# filler: everyday files that name the room but say nothing about its code
+	var fillers: Array = []
+	for app in NOISE_TEXT.keys():
+		if app_ids.has(app):
+			for t in NOISE_TEXT[app]:
+				fillers.append([app, t[0], t[1]])
+	for id in order:
+		var mine: Array = fillers.duplicate()
+		_shuffle(mine, rng)
+		for t in mine.slice(0, NOISE_PER_DOOR):
+			docs.append(_doc(t[0], t[1], t[2], _vars(rooms[id], people_pool, rng), rng))
 
 	var decoys: Dictionary = level.get("DECOYS", {})
 	for app in decoys.keys():
@@ -116,6 +135,59 @@ func _make_docs(rng: RandomNumberGenerator, level: Dictionary, used: Dictionary)
 			pin = _all[rng.randi_range(0, 9999)]
 		docs.append(_doc(t[0], t[1], t[2], {"pin": pin}, rng))
 	_shuffle(docs, rng)
+
+# ---------- phones ----------
+# Some rooms have a phone. The Hacker is given the NUMBERS only. To learn which room a number rings in he can call it and
+# ask the others, or the Locksmith can search the files: one file links the number to a person, another says where the person works.
+func _make_phones(rng: RandomNumberGenerator, people_pool: Dictionary, app_ids: Array) -> void:
+	phones.clear()
+	var ids: Array = order.duplicate()
+	_shuffle(ids, rng)
+	var used_numbers := {}
+	var used_people := {}
+	for id in ids.slice(0, mini(PHONE_COUNT, ids.size())):
+		var room: String = rooms[id]
+		var names: Array = people_pool.get(room, FALLBACK_NAMES)
+		var unique: Array = []   # names that only work in this room, so a name points to exactly one room
+		for n in names:
+			var elsewhere := false
+			for r in people_pool.keys():
+				if r != room and people_pool[r].has(n):
+					elsewhere = true
+			if not elsewhere:
+				unique.append(n)
+		var person: String = ""
+		if not unique.is_empty():
+			person = unique[rng.randi_range(0, unique.size() - 1)]
+		else:
+			# every name is shared with another room: add a surname so the full name points to ONE room
+			var sur: String = SURNAMES[rng.randi_range(0, SURNAMES.size() - 1)]
+			person = "%s %s" % [names[rng.randi_range(0, names.size() - 1)], sur]
+			while used_people.has(person):
+				sur = SURNAMES[rng.randi_range(0, SURNAMES.size() - 1)]
+				person = "%s %s" % [names[rng.randi_range(0, names.size() - 1)], sur]
+		used_people[person] = true
+		reserved_people[person] = true
+		var number := _phone_number(rng, used_numbers)
+		phones.append({"number": number, "room": id, "person": person})
+		# the file that links the number to the person (a directory, a note or a phone screen)
+		var extras: Array = ["Reception", "Facilities", "IT Support", "Cleaning crew", "Front gate"]
+		_shuffle(extras, rng)
+		var extra1: String = extras[0]
+		var extra2: String = extras[1]
+		var vars := {"person": person, "number": number, "room": room, "room_l": room if room.length() <= 3 else room.to_lower(),
+			"extra1": extra1, "num1": _phone_number(rng, used_numbers), "extra2": extra2, "num2": _phone_number(rng, used_numbers),
+			"other": "Reception"}
+		_add_doc(PHONE_NUMBER_TEXT, app_ids, vars, rng)
+		# the file that says where the person works
+		_add_doc(PHONE_ROOM_TEXT, app_ids, vars, rng)
+
+func _phone_number(rng: RandomNumberGenerator, used: Dictionary) -> String:
+	var n := ""
+	while n == "" or used.has(n):
+		n = "555-%04d" % rng.randi_range(100, 9999)
+	used[n] = true
+	return n
 
 # Chooses which pieces of a code the files will give away. Starts from "every code that uses exactly the
 # worn digits" and keeps adding a piece until only the real code is left.
@@ -220,7 +292,7 @@ func _vars(room: String, people_pool: Dictionary, rng: RandomNumberGenerator) ->
 	var everyone: Array = []
 	for r in people_pool.keys():
 		for p in people_pool[r]:
-			if p != person:
+			if p != person and not reserved_people.has(p):
 				everyone.append(p)
 	if everyone.is_empty():
 		for p in FALLBACK_NAMES:
@@ -391,3 +463,65 @@ const PIN_DECOYS := [
 	["photo", "Photo of a phone", "[PHOTO: a hand holding a phone, a chat open on the screen]\n\nMo: guest wifi pin?\nSam: {pin}\nMo: that's the printer\nSam: ...then I don't know"],
 	["web", "Customer support", "SUPPORT\n\nHave your case number ready. Yours begins with the digits {pin}. Our team is happy to help."],
 ]
+
+# everyday files that mention a room but give NO digits at all (keep it that way: no numbers in these texts)
+const NOISE_TEXT := {
+	"email": [
+		["Window in the {room_l}", "From: Facilities\nTo: {person}\n\nPlease remember to close the window in the {room_l} before you leave. It was open all weekend again and the rain got into the carpet.\n\n- Facilities"],
+		["Re: coffee machine", "From: {other}\nTo: {person}\n\nNo, the coffee machine is not in the {room_l}, it has always been in the kitchen. Somebody keeps moving it and I am not saying who.\n\n- {other}"],
+		["Lost umbrella", "From: Reception\nTo: All staff\n\nA black umbrella was left in the {room_l} after Friday's meeting. It is at the front desk if it is yours.\n\n- Reception"],
+		["Cleaning schedule", "From: Facilities\nTo: {room} team\n\nThe cleaners will do the {room_l} on Thursday evening this time. Please clear your desks and take any cups home.\n\n- Facilities"],
+		["Re: the keypad beeping", "From: {person}\nTo: Facilities\n\nThe keypad at the {room_l} door beeps twice every time somebody walks past. Is the battery low or is it haunted? Either way, please have a look.\n\n- {person}"],
+		["Printer, again", "From: {other}\nTo: {person}\n\nThe printer near the {room_l} is jammed again. I tried turning it off and on like IT said. It still hates us.\n\n- {other}"],
+	],
+	"note": [
+		["Reminder", "{room}: water the plants!!\n(the big one by the window, not the fake one)"],
+		["To do", "- ask {other} about the {room_l} lunch order\n- buy milk\n- tell Facilities the light in the {room_l} flickers"],
+		["Sticky note", "Whoever keeps eating my yoghurt from the {room_l} fridge: I know who you are."],
+		["Meeting notes", "{room_l} team sync\n- new chairs are coming\n- stop leaving cups on the shelves\n- {person} is organising the birthday cake"],
+		["Torn note", "...left the {room_l} lights on again. Please switch them off at night, the bill is huge..."],
+		["Note to self", "Call the plumber about the leak above the {room_l}. Ask for the nice one this time."],
+	],
+	"photo": [
+		["Photo of a phone", "[PHOTO: a hand holding a phone, a chat open on the screen]\n\n{other}: who left the {room_l} window open??\n{person}: not me!!\n{other}: it's raining inside"],
+		["Social media post", "[PHOTO: a half-eaten cake on a desk]\n\nCaption: \"someone's birthday in the {room_l} today, the cake was gone in five minutes, as always\"\n\nA few likes"],
+		["Photo of a phone", "[PHOTO: a phone screen with a group chat]\n\n{person}: anyone want lunch from the place around the corner?\n{other}: yes! can you bring mine to the {room_l}?\n{person}: only if you stop stealing my pens"],
+		["Photo of a desk", "[PHOTO: a messy desk with a cactus and three coffee cups]\n\nNote on the back: the {room_l} on a Monday morning."],
+		["Social media post", "[PHOTO: a cat sitting on a keyboard]\n\nCaption: \"working from the {room_l} today, my new colleague is very productive\""],
+		["Photo of a phone", "[PHOTO: a hand holding a phone, a chat open on the screen]\n\n{other}: did anyone fix the heater in the {room_l}?\n{person}: Facilities said they would come soon\n{other}: they said that last month too"],
+	],
+	"web": [
+		["Staff newsletter", "STAFF NEWSLETTER\n\nGood news from the {room_l}: the new coffee beans have arrived and the broken chair has finally been replaced. Thank you for your patience."],
+		["Office rules", "OFFICE RULES\n\nPlease keep the {room_l} tidy, switch off the lights when you leave, and do not feed the plants anything other than water."],
+		["Meet the team: {room}", "MEET THE TEAM: {room}\n\n{person} loves hiking, bad puns and strong coffee. Ask them about the time they got locked on the roof."],
+		["Events", "UPCOMING EVENTS\n\nPizza night is back! The {room_l} team has promised to bring dessert, so expect something with chocolate."],
+		["Facilities news", "FACILITIES NEWS\n\nThe {room_l} will be repainted soon. Furniture will be covered, so please do not store anything valuable there over the weekend."],
+	],
+}
+
+# the file that links a phone number to a person ({person} {number}; {extra1} {num1} {extra2} {num2} are other people, they are not in this building)
+const PHONE_NUMBER_TEXT := {
+	"web": [
+		["Staff directory", "STAFF DIRECTORY\n\n{person}    {number}\n{extra1}    {num1}\n{extra2}    {num2}\n\nReception: dial zero from any desk phone."],
+	],
+	"note": [
+		["Phone numbers", "numbers I can never remember:\n{person}  {number}\n{extra1}  {num1}\nthe dentist  {num2}"],
+	],
+	"photo": [
+		["Photo of a phone", "[PHOTO: a hand holding a phone, the contacts open on the screen]\n\nContacts\n{person}  {number}\n{extra1}  {num1}"],
+	],
+}
+
+# the file that says where a person works ({person}, {room}, {room_l})
+const PHONE_ROOM_TEXT := {
+	"email": [
+		["Is {person} in today?", "From: {other}\nTo: Reception\n\nIs {person} in today? I need somebody from the {room_l}, it is about the delivery.\n\nFrom: Reception\nTo: {other}\n\nYes, {person} is at their desk in the {room_l} until the evening."],
+		["Welcome {person}!", "From: Management\nTo: All staff\n\nPlease welcome {person}, who works in the {room_l}. Their desk is the one by the window, so be nice or they will steal your stapler.\n\n- Management"],
+	],
+	"web": [
+		["Team page: {room}", "OUR {room} TEAM\n\n{person} - desk in the {room_l}, always has a spare pen and a bad joke."],
+	],
+	"photo": [
+		["Desk plate", "[PHOTO: a small desk with a name plate that says {person}, a sign on the wall behind it says {room}]"],
+	],
+}

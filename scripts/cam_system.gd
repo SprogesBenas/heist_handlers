@@ -239,6 +239,7 @@ func _spotted(i: int, rp: Vector3) -> void:
 	_sync(i)
 	building.add_alarm(2)
 	building.rush_nearest(rp)   # the nearest guard goes to check
+	building.radio(1, i + 1, 0)   # over the guard radio: "intruder spotted on cam N"
 	Net.send_event("spotted", float(i + 1))
 
 func _tampering(i: int) -> void:
@@ -248,6 +249,7 @@ func _tampering(i: int) -> void:
 	building.add_alarm(2)
 	var p: Vector3 = mounts[i].global_position
 	building.rush_nearest(Vector3(p.x, 0.0, p.z))
+	building.radio(2, i + 1, 0)   # "camera N feed looks wrong"
 	_change_mode(i, Mode.RECHARGE, RECHARGE_TIME)
 	Net.send_event("spotted", float(i + 1))
 

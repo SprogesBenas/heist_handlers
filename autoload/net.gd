@@ -20,7 +20,11 @@ signal steam_error(message: String)
 signal runner_state(pos: Vector3, yaw: float, pitch: float, light: bool)
 signal door_state(id: int, open: bool, side: float)
 signal event_received(kind: String, value: float)
-signal guard_state(id: int, pos: Vector3, yaw: float)
+signal guard_state(id: int, pos: Vector3, yaw: float, state: int)
+signal shirts_changed
+
+const SHIRT_SETTINGS_PATH := "user://shirt.cfg"
+const DEFAULT_SHIRT := Color(0.235, 0.015, 0.906)   # the shirt colour of character_teen.glb
 
 var players: Dictionary = {}  # peer_id -> name
 var roles: Dictionary = {}    # peer_id -> role
@@ -28,8 +32,12 @@ var my_name := "Player"
 var lobby_id := 0             # Steam lobby ID, 0 when not using Steam
 var heist_seed := 0
 var level_index := 0   # which entry of LEVEL_FILES the next heist uses (the host picks it)
+var shirt_colors: Dictionary = {}   # peer_id -> Color (the host keeps the master copy and sends it to everybody)
+var my_shirt := DEFAULT_SHIRT
+var menu_message := ""   # shown once on the main menu (e.g. "Lost connection to the host.")
 
 func _ready() -> void:
+	_load_shirt()
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	# in-game voice chat (see voice.gd); it must always be named "Voice" so the RPC paths match
 	var voice := preload("res://autoload/voice.gd").new()
@@ -54,6 +62,7 @@ func host(player_name: String) -> Error:
 	multiplayer.multiplayer_peer = peer
 	_reset_lists()
 	players[1] = my_name
+	shirt_colors[1] = my_shirt
 	players_changed.emit()
 	return OK
 
@@ -90,6 +99,7 @@ func _on_lobby_created(result: int, new_lobby_id: int) -> void:
 	multiplayer.multiplayer_peer = peer
 	_reset_lists()
 	players[1] = my_name
+	shirt_colors[1] = my_shirt
 	players_changed.emit()
 	lobby_ready.emit()
 
@@ -132,6 +142,36 @@ func leave() -> void:
 func _reset_lists() -> void:
 	players.clear()
 	roles.clear()
+	shirt_colors.clear()
+
+# ---------- shirt colour ----------
+func shirt_of(id: int) -> Color:
+	var c = shirt_colors.get(id, DEFAULT_SHIRT)
+	return c if typeof(c) == TYPE_COLOR else DEFAULT_SHIRT
+
+func set_my_shirt(c: Color) -> void:
+	c.a = 1.0
+	my_shirt = c
+	_save_shirt()
+	if not is_online():
+		return
+	if multiplayer.is_server():
+		shirt_colors[1] = c
+		_sync_shirts.rpc(shirt_colors)
+	else:
+		_shirt_up.rpc_id(1, c)
+
+func _load_shirt() -> void:
+	var cf := ConfigFile.new()
+	if cf.load(SHIRT_SETTINGS_PATH) == OK:
+		var c = cf.get_value("shirt", "color", DEFAULT_SHIRT)
+		if typeof(c) == TYPE_COLOR:
+			my_shirt = c
+
+func _save_shirt() -> void:
+	var cf := ConfigFile.new()
+	cf.set_value("shirt", "color", my_shirt)
+	cf.save(SHIRT_SETTINGS_PATH)
 
 func assign_roles() -> void:
 	if not multiplayer.is_server():
@@ -174,9 +214,9 @@ func send_event(kind: String, value: float) -> void:
 	if is_online():
 		_event.rpc(kind, value)
 
-func send_guard(id: int, pos: Vector3, yaw: float) -> void:
+func send_guard(id: int, pos: Vector3, yaw: float, state := 0) -> void:
 	if is_online() and multiplayer.is_server():
-		_guard_state.rpc(id, pos, yaw)
+		_guard_state.rpc(id, pos, yaw, state)
 
 func _clean_name(n: String) -> String:
 	var s := n.strip_edges().substr(0, 20)
@@ -185,6 +225,7 @@ func _clean_name(n: String) -> String:
 # ---------- connection events ----------
 func _on_connected_to_server() -> void:
 	_register.rpc_id(1, my_name)
+	_shirt_up.rpc_id(1, my_shirt)
 	joined.emit()
 
 func _on_connection_failed() -> void:
@@ -199,8 +240,10 @@ func _on_peer_disconnected(id: int) -> void:
 	if not multiplayer.is_server():
 		return
 	players.erase(id)
+	shirt_colors.erase(id)
 	_sync_players.rpc(players)
 	_sync_roles.rpc({})
+	_sync_shirts.rpc(shirt_colors)
 
 # ---------- RPCs ----------
 @rpc("any_peer", "reliable")
@@ -212,6 +255,22 @@ func _register(player_name: String) -> void:
 	_sync_players.rpc(players)
 	_sync_roles.rpc({})
 	_sync_level.rpc(level_index)
+
+@rpc("any_peer", "reliable")
+func _shirt_up(c: Color) -> void:
+	if not multiplayer.is_server():
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if not players.has(id):
+		return
+	c.a = 1.0
+	shirt_colors[id] = c
+	_sync_shirts.rpc(shirt_colors)
+
+@rpc("authority", "call_local", "reliable")
+func _sync_shirts(new_colors: Dictionary) -> void:
+	shirt_colors = new_colors
+	shirts_changed.emit()
 
 @rpc("authority", "call_local", "reliable")
 func _sync_players(new_players: Dictionary) -> void:
@@ -236,7 +295,7 @@ func _begin_heist(seed_value: int, level: int) -> void:
 
 @rpc("authority", "call_local", "reliable")
 func _back_to_lobby() -> void:
-	get_tree().change_scene_to_file("res://scenes/main_menu.tscn")
+	get_tree().change_scene_to_file("res://scenes/waiting_room.tscn")
 
 @rpc("any_peer", "unreliable")
 func _runner_state(pos: Vector3, yaw: float, pitch: float, light: bool) -> void:
@@ -253,5 +312,5 @@ func _event(kind: String, value: float) -> void:
 	event_received.emit(kind, value)
 
 @rpc("authority", "unreliable")
-func _guard_state(id: int, pos: Vector3, yaw: float) -> void:
-	guard_state.emit(id, pos, yaw)
+func _guard_state(id: int, pos: Vector3, yaw: float, state: int) -> void:
+	guard_state.emit(id, pos, yaw, state)
