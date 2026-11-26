@@ -4,6 +4,7 @@ const DoorScript := preload("res://scripts/door.gd")
 const DOOR_MODEL_PATH := "res://assets/office_door.glb"
 const TargetScript := preload("res://scripts/target.gd")
 const HidingBoxScript := preload("res://scripts/hiding_box.gd")
+const PropsScript := preload("res://scripts/props.gd")
 const PlayerScene := preload("res://scenes/player.tscn")
 
 const CELL := 2.0
@@ -38,12 +39,15 @@ var door_cells := {}
 var runner_pos := Vector3.ZERO
 var runner_light := true
 var runner_hidden := false          # true while the Runner is inside a hiding box
+var runner_stance := 0               # 0 stand, 1 crouch, 2 roll, 3 stumble (kept up to date for every player)
 var runner_sprinting := false       # true while the Runner is sprinting (the guard can hear it)
 var sprint_alarmed := false         # this sprint already cost an alarm point
 var blocked_cells := {}             # cells (Vector2i) where a hiding box stands: the guard walks around them
 
 var has_target := false
 var won := false
+var sabotage: Node
+var traps: Node          # lasers and tripwires (traps.gd)
 var elapsed := 0.0
 var objective_label := Label.new()
 var win_label := Label.new()
@@ -142,6 +146,9 @@ func _ready() -> void:
 	cam_system = preload("res://scripts/cam_system.gd").new()
 	add_child(cam_system)
 	cam_system.setup(self, cam_cells, CAM_FACING, multiplayer.is_server(), WALL_HEIGHT)
+	traps = preload("res://scripts/traps.gd").new()   # lasers and tripwires, only visible to Eyes in infrared
+	add_child(traps)
+	traps.setup(self, int(level.get("TRAPS", -1)))
 	if my_role == "Eyes":
 		var eyes := preload("res://scripts/eyes_view.gd").new()
 		room.left_vp.add_child(eyes)
@@ -152,6 +159,9 @@ func _ready() -> void:
 	Net.door_state.connect(_on_remote_door)
 	Net.runner_state.connect(_on_runner_state)
 	Net.event_received.connect(_on_event)
+	sabotage = preload("res://scripts/sabotage.gd").new()   # random sabotage events + the replay log (phase 9)
+	add_child(sabotage)
+	sabotage.setup(self, room, my_role, float(level.get("EVENT_RATE", 1.0)))
 
 func _process(delta: float) -> void:
 	if not won:
@@ -209,6 +219,7 @@ func _build() -> void:
 				"l": _make_light_panel(pos)
 				"1", "2", "3", "4", "5", "6", "7", "8": cam_cells[int(row[c])] = Vector2i(c, r)
 	_make_hiding_boxes()
+	PropsScript.build_level(self, level.get("PROPS", []), MAP, CELL)   # wardrobes, water dispensers, mops... (see props.gd)
 
 # ---------- hiding boxes ----------
 func _make_hiding_boxes() -> void:
@@ -401,7 +412,7 @@ func _spawn_player(pos: Vector3, c: int, r: int) -> void:
 	p.rotation_degrees.y = _start_yaw(c, r)
 	add_child(p)
 	player_node = p
-	p.get_node("Head/Camera3D/Flashlight").visible = false
+	p.flashlight.visible = false
 	runner_light = false
 	runner_pos = pos
 	if not is_runner:
@@ -508,6 +519,8 @@ func _show_win(time_taken: float) -> void:
 	if Net.is_online():
 		hint = "Host: press R to return to the lobby" if multiplayer.is_server() else "Waiting for the host..."
 	win_label.text = "HEIST COMPLETE!\nTime: %.1f s   Alarms: %d/%d\n\n%s" % [time_taken, alarm, ALARM_MAX, hint]
+	if sabotage != null:
+		win_label.text += sabotage.replay_text()
 	win_label.visible = true
 
 # ---------- local events (Runner) ----------
@@ -537,9 +550,13 @@ func _on_runner_state(pos: Vector3, yaw: float, pitch: float, light: bool) -> vo
 	ghost_pos = pos
 	ghost_yaw = yaw
 	ghost_pitch = pitch
-	ghost.get_node("Head/Camera3D/Flashlight").visible = light
+	ghost.set_flash_visible(light)   # (the light is on the back of his phone)
 
 func _on_event(kind: String, value: float) -> void:
+	if kind.begins_with("phone:"):   # the Runner raised / put away his phone (only the Runner sends this in a heist)
+		if ghost != null:
+			ghost.set_phone_visible(value > 0.5)
+		return
 	match kind:
 		"grabbed":
 			has_target = true
@@ -558,6 +575,7 @@ func _on_event(kind: String, value: float) -> void:
 			if not runner_sprinting:
 				sprint_alarmed = false
 		"stance":
+			runner_stance = int(value)
 			if ghost != null:
 				ghost.set_stance_visual(int(value))
 		"hide":
@@ -577,6 +595,9 @@ func _on_event(kind: String, value: float) -> void:
 		"cam":
 			if cam_system != null:
 				cam_system.apply_sync(value)
+		"trap":
+			if traps != null:
+				traps.flash(int(value) - 1)
 		"spotted":
 			if cam_system != null:
 				cam_system.flash(int(value) - 1)
@@ -637,6 +658,8 @@ func _show_lose(reason: String) -> void:
 	if Net.is_online():
 		hint = "Host: press R to return to the lobby" if multiplayer.is_server() else "Waiting for the host..."
 	win_label.text = "HEIST FAILED\n%s\n\n%s" % [reason, hint]
+	if sabotage != null:
+		win_label.text += sabotage.replay_text()
 	win_label.visible = true
 
 # every guard has his own patrol route. A level lists them in GUARD_ROUTES (an array of routes, one per guard);

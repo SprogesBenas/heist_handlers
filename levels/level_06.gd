@@ -51,6 +51,42 @@ const HIDING_SPOTS := [
 	{"cell": Vector2i(38, 2), "yaw": 0},
 ]
 
+# furniture and clutter (see scripts/props.gd for the sizes): wardrobe, water_dispenser, mop, water_bucket, trash_bin.
+#   cell  = the map cell (column, row) the prop stands in
+#   wall  = the side of that cell its back is against: N, E, S or W. That side MUST be a wall, so nothing floats in a room
+#   along = optional: slide it along that wall in metres (a cell is 2 m wide; + = east on N/S walls, + = south on E/W walls)
+# tools/check_levels.py makes sure nothing blocks a door, the guard's route, a camera, the start, the target or a hiding box.
+const PROPS := [
+	# accounting
+	{"type": "wardrobe", "cell": Vector2i(1, 6), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(5, 11), "wall": "E"},
+	# HR
+	{"type": "wardrobe", "cell": Vector2i(1, 18), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(5, 24), "wall": "E"},
+	# legal
+	{"type": "wardrobe", "cell": Vector2i(14, 12), "wall": "S"},
+	{"type": "trash_bin", "cell": Vector2i(19, 10), "wall": "E"},
+	# storeroom
+	{"type": "wardrobe", "cell": Vector2i(16, 22), "wall": "S"},
+	{"type": "mop", "cell": Vector2i(14, 16), "wall": "N", "along": 0.35},
+	{"type": "water_bucket", "cell": Vector2i(14, 16), "wall": "N", "along": -0.3},
+	# lab
+	{"type": "water_dispenser", "cell": Vector2i(30, 12), "wall": "S"},
+	{"type": "trash_bin", "cell": Vector2i(26, 12), "wall": "W"},
+	# sales
+	{"type": "wardrobe", "cell": Vector2i(26, 20), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(30, 22), "wall": "S"},
+	# security
+	{"type": "wardrobe", "cell": Vector2i(44, 6), "wall": "E"},
+	{"type": "trash_bin", "cell": Vector2i(44, 11), "wall": "E"},
+	# executive office
+	{"type": "wardrobe", "cell": Vector2i(44, 19), "wall": "E"},
+	# hallways
+	{"type": "water_dispenser", "cell": Vector2i(21, 6), "wall": "W"},
+	{"type": "water_dispenser", "cell": Vector2i(24, 17), "wall": "E"},
+	{"type": "trash_bin", "cell": Vector2i(28, 3), "wall": "N"},
+]
+
 const GUARD_WAYPOINTS := [
 	Vector2i(22, 4), Vector2i(9, 4), Vector2i(9, 10), Vector2i(15, 10),
 	Vector2i(9, 10), Vector2i(3, 8), Vector2i(9, 8), Vector2i(9, 19),

@@ -9,6 +9,7 @@ var tiles: Array = []
 var recorded: Array = []   # the pre-heist recording of each camera
 var frozen: Array = []     # the frame captured when a camera was frozen
 var selected := 0
+var ir_cam := -1      # the one camera that is in infrared (shows lasers and tripwires), or -1
 var aim_timer := 0.0
 const AIM_REPEAT := 0.15   # while an arrow key is held, one step this often
 var hint := Label.new()
@@ -106,7 +107,7 @@ func setup(cam_system: Node) -> void:
 		tiles.append({"sub": sub, "cam": cam, "aim": aim_label, "frame": frame, "rect": rect, "mat": mat, "label": label, "status": status,
 				"bar": bar, "flash": flash, "timer": float(i) / n / TILE_FPS})
 
-	hint.text = "click or 1-%d: select camera     arrows: aim     F: freeze     S: swap to recorded feed" % n
+	hint.text = "click or 1-%d: select camera     arrows: aim     F: freeze     S: swap to recorded feed     I: infrared scan (lasers, tripwires)" % n
 	hint.add_theme_font_size_override("font_size", 22)
 	hint.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 	hint.offset_top = -36.0
@@ -156,6 +157,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_6: selected = 5
 			KEY_F: cs.request_tool(selected, 1)
 			KEY_S: cs.request_tool(selected, 2)
+			KEY_I: ir_cam = -1 if ir_cam == selected else selected
 		selected = clampi(selected, 0, tiles.size() - 1)
 
 func _process(delta: float) -> void:
@@ -188,6 +190,11 @@ func _process(delta: float) -> void:
 			text = "swap busy"
 
 		var rect: TextureRect = t["rect"]
+		var ir := i == ir_cam and m == CamSystem.Mode.LIVE
+		(t["cam"] as Camera3D).cull_mask = 13 if ir else 5   # 13 = also draw layer 4: the lasers
+		rect.modulate = Color(0.55, 1.0, 0.65) if ir else Color.WHITE
+		if ir and text == "":
+			text = "INFRARED"
 		rect.texture = tex
 		(t["mat"] as ShaderMaterial).set_shader_parameter("degrade", degrade)
 		var status: Label = t["status"]

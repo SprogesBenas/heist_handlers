@@ -18,7 +18,6 @@ const ROOM_H := 3.6
 const PlayerScene := preload("res://scenes/player.tscn")
 const PlayerScript := preload("res://scripts/player.gd")
 const HidingBoxScript := preload("res://scripts/hiding_box.gd")
-const EYE_OFFSET := -0.25            # camera is this much lower than the Runner's eyes (1.6 m), so 1.35 m. 0.0 = same as in a heist
 const SEND_INTERVAL := 1.0 / 20.0    # how often your position is sent to the others
 const NAME_HEIGHT := 1.5             # name tag height above an avatar's feet (the character model is about 1.1 m tall)
 const START_POS := Vector3(-1.5, 0.0, -ROOM_D / 2.0 + 1.8)   # the red start pedestal, near the back wall
@@ -58,6 +57,7 @@ func _ready() -> void:
 	_build_local_player()
 	_build_hud()
 	Net.players_changed.connect(_on_players_changed)
+	Net.event_received.connect(_on_phone_event)
 	Net.level_changed.connect(_refresh_hud)
 	Net.roles_changed.connect(_refresh_hud)
 	Net.shirts_changed.connect(_refresh_shirts)
@@ -253,7 +253,6 @@ func _process(delta: float) -> void:
 			continue
 		n.global_position = n.global_position.lerp(a["pos"], k)
 		n.rotation.y = lerp_angle(n.rotation.y, a["yaw"], k)
-	me.eye_base.y = 0.0 if me.hiding_box != null else EYE_OFFSET   # (in a box his eyes stay at the peek holes)
 	_update_prompt()
 
 # ---------- the buttons ----------
@@ -408,6 +407,7 @@ func _spawn_remote(id: int) -> void:
 	root.add_child(rig)
 	if rig.build():
 		rig.set_shirt_color(Net.shirt_of(id))
+		rig.phone_layer = 1   # (his phone is seen by the lobby camera)
 		_to_layer_1(rig)   # the rig puts itself on layer 3, which the player's own camera ignores (so he doesn't see his own body): move the others to layer 1
 	else:   # model missing: a plain capsule instead
 		rig.queue_free()
@@ -441,6 +441,19 @@ func _spawn_remote(id: int) -> void:
 		proxy.add_child(cs)
 	add_child(proxy)
 	remote[id] = {"node": root, "rig": rig, "label": label, "proxy": proxy, "last": Vector3.ZERO, "vel_s": Vector3.ZERO, "pos": Vector3.ZERO, "yaw": 0.0, "stance": 0, "fresh": true}
+
+# somebody raised / put away their phone: show it in their avatar's hands
+func _on_phone_event(kind: String, value: float) -> void:
+	if kind.begins_with("flash:"):   # the flash of his phone: the lamp on the back and the light
+		var fid := int(kind.substr(6))
+		if remote.has(fid) and remote[fid]["rig"] != null:
+			(remote[fid]["rig"] as CharacterRig).set_flash(value > 0.5)
+		return
+	if not kind.begins_with("phone:"):
+		return
+	var id := int(kind.substr(6))
+	if remote.has(id) and remote[id]["rig"] != null:
+		(remote[id]["rig"] as CharacterRig).set_phone(value > 0.5)
 
 func _to_layer_1(n: Node) -> void:
 	if n is MeshInstance3D:

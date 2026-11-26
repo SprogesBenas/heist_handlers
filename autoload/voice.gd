@@ -13,7 +13,7 @@ extends Node
 
 const Codec := preload("res://autoload/voice_codec.gd")
 
-const SHOW_TEST_BUTTON := true   # TEMP: the mute test button + M key. Set to false to remove it.
+const SHOW_TEST_BUTTON := false   # the mute test button + M key. The sabotage events mute the mic now (set to true to test muting by hand).
 const SETTINGS_PATH := "user://voice_settings.cfg"
 const GAIN := 1.0
 const GATE_RMS := 0.002          # quieter than this counts as silence and isn't sent (whispers are louder)
@@ -24,7 +24,8 @@ const PREFILL_SEC := 0.06        # small cushion when someone starts talking, ag
 const MAX_PACKET_BYTES := 2048
 
 var muted := false
-var voice_volume := 1.0   # 0.0 - 2.0, how loud the other players sound to you
+var voice_volume := 1.0   # 0.0 - 2.0, how loud the other players sound to you (everybody)
+var player_volumes := {}  # player name -> 0.0 - 2.0: your own mix for each person (saved, so a loud friend stays turned down)
 
 var _codec := Codec.new()
 var _pending := PackedFloat32Array()
@@ -39,6 +40,7 @@ var _in_opt: OptionButton
 var _out_opt: OptionButton
 var _vol_slider: HSlider
 var _vol_label: Label
+var _players_box: VBoxContainer
 var _level_bar: ProgressBar
 var _prev_mouse := Input.MOUSE_MODE_VISIBLE
 
@@ -132,7 +134,7 @@ func _make_voice(peer_id: int) -> void:
 	gen.buffer_length = GEN_BUFFER_SEC
 	var p := AudioStreamPlayer.new()
 	p.stream = gen
-	p.volume_db = _volume_db()
+	p.volume_db = _peer_db(peer_id)
 	add_child(p)
 	p.play()
 	var pb: AudioStreamGeneratorPlayback = p.get_stream_playback()
@@ -149,6 +151,9 @@ func _load_settings() -> void:
 	if cfg.load(SETTINGS_PATH) != OK:
 		return
 	voice_volume = clampf(float(cfg.get_value("voice", "volume", 1.0)), 0.0, 2.0)
+	if cfg.has_section("player_volumes"):
+		for k in cfg.get_section_keys("player_volumes"):
+			player_volumes[k] = clampf(float(cfg.get_value("player_volumes", k)), 0.0, 2.0)
 	var out_dev := str(cfg.get_value("voice", "output_device", "Default"))
 	if out_dev in AudioServer.get_output_device_list():
 		AudioServer.output_device = out_dev
@@ -160,12 +165,16 @@ func _save_settings() -> void:
 	var cfg := ConfigFile.new()
 	cfg.load(SETTINGS_PATH)   # keep anything else in the file
 	cfg.set_value("voice", "volume", voice_volume)
+	for k in player_volumes:
+		cfg.set_value("player_volumes", k, player_volumes[k])
 	cfg.set_value("voice", "output_device", AudioServer.output_device)
 	cfg.set_value("voice", "input_device", AudioServer.input_device)
 	cfg.save(SETTINGS_PATH)
 
-func _volume_db() -> float:
-	return -80.0 if voice_volume <= 0.001 else linear_to_db(voice_volume)
+# how loud one particular player sounds to you: the master volume times your setting for that person
+func _peer_db(peer_id: int) -> float:
+	var mult := voice_volume * float(player_volumes.get(str(Net.players.get(peer_id, "")), 1.0))
+	return -80.0 if mult <= 0.001 else linear_to_db(mult)
 
 # ---------- top buttons: TEMP mute test + audio settings ----------
 func _build_top_buttons() -> void:
@@ -185,7 +194,7 @@ func _build_top_buttons() -> void:
 		row.add_child(_btn)
 		_update_button()
 	var audio_btn := Button.new()
-	audio_btn.text = "Audio settings (F10)"
+	audio_btn.text = "Audio settings"
 	audio_btn.focus_mode = Control.FOCUS_NONE
 	audio_btn.custom_minimum_size = Vector2(170, 32)
 	audio_btn.pressed.connect(_toggle_panel)
@@ -269,6 +278,14 @@ func _build_settings_panel() -> void:
 	box.add_child(_vol_slider)
 	_update_volume_label()
 
+	box.add_child(HSeparator.new())
+	var each_lbl := Label.new()
+	each_lbl.text = "Each player's volume (only changes what YOU hear)"
+	box.add_child(each_lbl)
+	_players_box = VBoxContainer.new()
+	_players_box.add_theme_constant_override("separation", 6)
+	box.add_child(_players_box)
+
 	var close := Button.new()
 	close.text = "Close"
 	close.focus_mode = Control.FOCUS_NONE
@@ -281,9 +298,46 @@ func _toggle_panel() -> void:
 		Input.mouse_mode = _prev_mouse
 	else:
 		_refresh_devices()
+		_refresh_players()
 		_prev_mouse = Input.mouse_mode
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 		_ui.visible = true
+
+# one slider per other player, so a very loud (or very quiet) microphone can be balanced
+func _refresh_players() -> void:
+	for c in _players_box.get_children():
+		c.queue_free()
+	var me := multiplayer.get_unique_id()
+	var any := false
+	for id in Net.players:
+		if id == me:
+			continue
+		any = true
+		var pname := str(Net.players[id])
+		var role := str(Net.roles.get(id, ""))
+		var title := pname if role == "" else "%s (%s)" % [pname, role]
+		var lbl := Label.new()
+		_players_box.add_child(lbl)
+		var sl := HSlider.new()
+		sl.focus_mode = Control.FOCUS_NONE
+		sl.min_value = 0.0
+		sl.max_value = 2.0
+		sl.step = 0.05
+		sl.value = float(player_volumes.get(pname, 1.0))
+		_players_box.add_child(sl)
+		lbl.text = "%s: %d%%" % [title, int(round(sl.value * 100.0))]
+		sl.value_changed.connect(_on_player_volume.bind(id, pname, title, lbl))
+		sl.drag_ended.connect(func(_changed: bool): _save_settings())
+	if not any:
+		var none := Label.new()
+		none.text = "No other players are connected."
+		_players_box.add_child(none)
+
+func _on_player_volume(value: float, id: int, pname: String, title: String, lbl: Label) -> void:
+	player_volumes[pname] = value
+	lbl.text = "%s: %d%%" % [title, int(round(value * 100.0))]
+	if _voices.has(id):
+		(_voices[id]["player"] as AudioStreamPlayer).volume_db = _peer_db(id)
 
 func _refresh_devices() -> void:
 	_fill_options(_in_opt, AudioServer.get_input_device_list(), AudioServer.input_device)
@@ -308,7 +362,7 @@ func _on_volume_changed(value: float) -> void:
 	voice_volume = value
 	_update_volume_label()
 	for id in _voices:
-		(_voices[id]["player"] as AudioStreamPlayer).volume_db = _volume_db()
+		(_voices[id]["player"] as AudioStreamPlayer).volume_db = _peer_db(id)
 	_save_settings()
 
 func _update_volume_label() -> void:
@@ -319,9 +373,7 @@ func _input(event: InputEvent) -> void:
 	var key := event as InputEventKey
 	if key == null or not key.pressed or key.echo:
 		return
-	if key.physical_keycode == KEY_F10:
-		_toggle_panel()
-	elif SHOW_TEST_BUTTON and key.physical_keycode == KEY_M:
+	if SHOW_TEST_BUTTON and key.physical_keycode == KEY_M:
 		if not _typing_in_text_field(get_tree().root):   # don't mute while typing a name / code / answer
 			set_muted(not muted)
 

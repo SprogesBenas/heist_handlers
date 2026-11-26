@@ -17,6 +17,11 @@ def parse(path):
     d['hide'] = [(int(a), int(b)) for a, b in re.findall(r'Vector2i\((\d+), (\d+)\)', hs)]
     gw = re.search(r'const GUARD_WAYPOINTS := \[(.*?)\n\]', t, re.S).group(1)
     d['guard'] = [(int(a), int(b)) for a, b in re.findall(r'Vector2i\((\d+), (\d+)\)', gw)]
+    d['props'] = []
+    pm = re.search(r'const PROPS := \[(.*?)\n\]', t, re.S)
+    if pm:
+        for m in re.finditer(r'\{"type": "(\w+)", "cell": Vector2i\((\d+), (\d+)\), "wall": "([NESW])"(?:, "along": (-?[\d.]+))?\}', pm.group(1)):
+            d['props'].append({'type': m.group(1), 'cell': (int(m.group(2)), int(m.group(3))), 'wall': m.group(4), 'along': float(m.group(5) or 0)})
     d['doors'] = {}
     for m in re.finditer(r'Vector2i\((\d+), (\d+)\): \{"room": "([^"]+)".*?"dir": Vector3\((-?\d+), 0, (-?\d+)\)(?:, "locked": (true|false))?', t):
         d['doors'][(int(m.group(1)), int(m.group(2)))] = (m.group(3), (int(m.group(4)), int(m.group(5))), m.group(6) != 'false')
@@ -57,6 +62,56 @@ def sees(g, cam, f, cell):
     if d < 0.5 or d * 2 >= 40: return False
     if (dx * f[0] + dy * f[1]) / d < 0.77: return False
     return los(g, cam, cell)
+
+# ---------- props (furniture): sizes in metres, must match TYPES in scripts/props.gd ----------
+# type: (width along the wall, depth out from the wall)
+PROP_SIZE = {'wardrobe': (1.15, 0.55), 'water_dispenser': (0.54, 0.54), 'mop': (0.6, 0.23), 'water_bucket': (0.4, 0.42), 'trash_bin': (0.45, 0.45)}
+WALL_STEP = {'N': (0, -1), 'S': (0, 1), 'E': (1, 0), 'W': (-1, 0)}
+CELL_M = 2.0
+
+def prop_rect(p):
+    """The floor area of a prop as (x0, z0, x1, z1) in metres."""
+    w, dp = PROP_SIZE[p['type']]
+    cx, cz = (p['cell'][0] + .5) * CELL_M, (p['cell'][1] + .5) * CELL_M
+    sx, sz = WALL_STEP[p['wall']]
+    off = CELL_M / 2 - dp / 2 - 0.02
+    px, pz = cx + sx * off, cz + sz * off
+    if p['wall'] in 'NS': px += p['along']; hx, hz = w / 2, dp / 2
+    else: pz += p['along']; hx, hz = dp / 2, w / 2
+    return (px - hx, pz - hz, px + hx, pz + hz)
+
+def check_props(d, guard_cells, errs, info):
+    g = d['map']; H = len(g); W = len(g[0])
+    P = find(g, 'P'); E = find(g, 'E'); T = find(g, 'T')
+    dcells = find(g, 'D')
+    special = set(dcells) | set(P) | set(E) | set(T) | set(d['hide'])
+    for ch in '12345678': special |= set(find(g, ch))
+    near_door = {(x + dx, y + dy) for (x, y) in dcells for dx in range(-2, 3) for dy in range(-2, 3)}
+    near_spawn = {(x + dx, y + dy) for (x, y) in P + E + T for dx in (-1, 0, 1) for dy in (-1, 0, 1)}
+    rects = []
+    for p in d['props']:
+        name = '%s at %s (%s wall)' % (p['type'], p['cell'], p['wall'])
+        if p['type'] not in PROP_SIZE: errs.append('%s: unknown prop type' % name); continue
+        c = p['cell']
+        if not (0 <= c[1] < H and 0 <= c[0] < W) or g[c[1]][c[0]] == '#': errs.append('%s: not on a floor cell' % name); continue
+        sx, sy = WALL_STEP[p['wall']]
+        if g[c[1] + sy][c[0] + sx] != '#': errs.append('%s: that side of the cell is not a wall, the prop would float in the room' % name)
+        opp = (c[0] - sx, c[1] - sy)
+        if g[opp[1]][opp[0]] == '#': errs.append('%s: walls on both sides of the cell, it is a narrow corridor' % name)
+        if c in special: errs.append('%s: that cell is a door, start, target, camera, elevator or hiding box' % name)
+        if c in near_door: errs.append('%s: too close to a door (keypad and plaque are there, and the door swings)' % name)
+        if c in near_spawn: errs.append('%s: too close to the start, an elevator or the target' % name)
+        if c in guard_cells: errs.append('%s: on the guard\'s route' % name)
+        w = PROP_SIZE[p['type']][0]
+        if abs(p['along']) > CELL_M / 2 - w / 2 - 0.02 + 1e-9: errs.append('%s: "along" %.2f pushes it out of its cell (max %.2f)' % (name, p['along'], CELL_M / 2 - w / 2 - 0.02))
+        r = prop_rect(p)
+        for (q, qn) in rects:
+            if r[0] < q[2] + .08 and q[0] < r[2] + .08 and r[1] < q[3] + .08 and q[1] < r[3] + .08:
+                errs.append('%s overlaps (or nearly touches) %s' % (name, qn))
+        rects.append((r, name))
+    kinds = {}
+    for p in d['props']: kinds[p['type']] = kinds.get(p['type'], 0) + 1
+    if d['props']: info.append('props: ' + ', '.join('%d %s' % (n, k) for k, n in sorted(kinds.items())))
 
 def check(d, verbose=True):
     g = d['map']; errs = []; info = []
@@ -135,6 +190,11 @@ def check(d, verbose=True):
     sims = []
     for e in E:
         w = window(e); sims.append(sum(1 for a, b in zip(wp_, w) if a == b) / len(w))
+    gcells = set()
+    for i in range(len(wp)):
+        pp = path(g, wp[i], wp[(i + 1) % len(wp)], boxes)
+        gcells.add(wp[i]); gcells.update(pp or [])
+    check_props(d, gcells, errs, info)
     info.insert(0, '%dx%d cells, %d doors (%d locked), %d cameras, %d fake elevators, %d hiding boxes' % (W, H, len(dcells), nlocked, ncam, len(E), len(boxes)))
     info.append('start->target: %d cells (~%d s walking), passes %d doors (%d locked), time limit %d s' % (len(pr) - 1, (len(pr) - 1) * 2 / 4.0, len(doors_on), len(locked), d['time']))
     info.append('guard loop: ~%d cells, ~%d s per lap' % (L, L * 2 / 1.8))

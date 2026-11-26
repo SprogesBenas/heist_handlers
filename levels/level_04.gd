@@ -54,6 +54,31 @@ const HIDING_SPOTS := [
 	{"cell": Vector2i(17, 32), "yaw": 0},
 ]
 
+# furniture and clutter (see scripts/props.gd for the sizes): wardrobe, water_dispenser, mop, water_bucket, trash_bin.
+#   cell  = the map cell (column, row) the prop stands in
+#   wall  = the side of that cell its back is against: N, E, S or W. That side MUST be a wall, so nothing floats in a room
+#   along = optional: slide it along that wall in metres (a cell is 2 m wide; + = east on N/S walls, + = south on E/W walls)
+# tools/check_levels.py makes sure nothing blocks a door, the guard's route, a camera, the start, the target or a hiding box.
+const PROPS := [
+	# accounting
+	{"type": "wardrobe", "cell": Vector2i(3, 8), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(14, 10), "wall": "E"},
+	# break room
+	{"type": "water_dispenser", "cell": Vector2i(23, 9), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(31, 12), "wall": "E"},
+	# HR
+	{"type": "wardrobe", "cell": Vector2i(3, 25), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(11, 28), "wall": "E"},
+	# executive office
+	{"type": "wardrobe", "cell": Vector2i(31, 25), "wall": "E"},
+	{"type": "trash_bin", "cell": Vector2i(20, 23), "wall": "N"},
+	# hallways
+	{"type": "water_dispenser", "cell": Vector2i(18, 10), "wall": "E"},
+	{"type": "water_dispenser", "cell": Vector2i(10, 16), "wall": "N"},
+	{"type": "mop", "cell": Vector2i(4, 18), "wall": "S", "along": 0.35},
+	{"type": "water_bucket", "cell": Vector2i(4, 18), "wall": "S", "along": -0.3},
+]
+
 const GUARD_WAYPOINTS := [
 	Vector2i(17, 4), Vector2i(8, 7), Vector2i(17, 8), Vector2i(17, 14),
 	Vector2i(27, 17), Vector2i(27, 10), Vector2i(27, 17), Vector2i(20, 17),

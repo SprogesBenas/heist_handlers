@@ -13,6 +13,7 @@ extends Node3D
 # It finds the parts by the names you gave them: Head, Body, Hand_L, Hand_R, Foot_L, Foot_R.
 
 const MODEL_PATH := "res://assets/character_teen.glb"
+const PhoneScript := preload("res://scripts/phone.gd")
 const VISIBLE_LAYER := 4          # visibility layer 3: the cameras see him, the Runner's own view doesn't
 
 # --- walking (metres) ---
@@ -89,6 +90,15 @@ var roll := Vector2.ZERO
 var head_y := Vector2.ZERO
 var head_z := Vector2.ZERO
 var hand_z := Vector2.ZERO
+# holding up a phone (both hands on it, at arm's length in front of his face)
+var phone_layer := 4              # visibility layer of his phone: 4 = the camera tiles see it, the lobby sets 1
+var phone_on := false
+var phone_k := 0.0                # 0..1: how much of the pose is the phone pose
+var phone_node: Node3D
+var phone_light := true           # false: the phone gets no light of its own (the Player copy brings it)
+var flash_on := false             # the phone's flash
+var look_total := 0.0             # how far the head is turned down by looking (torso lean + head tilt), radians; negative = looking up
+var eye_model := Vector3(0.0, 1.35, 0.0)   # where his eye is right now, in model space (it follows the leaning torso and the tilting head)
 
 # returns false if the model is missing
 func build() -> bool:
@@ -125,6 +135,37 @@ func build() -> bool:
 
 # ---------- shirt colour ----------
 # every character gets its own copy of the shirt material, so changing one shirt doesn't change everybody's
+func set_phone(on: bool) -> void:
+	phone_on = on
+	if on and phone_node == null and model != null:
+		phone_node = PhoneScript.new()
+		model.add_child(phone_node)   # (in model space: the front of the character is +Z)
+		phone_node.build(true, phone_layer, false)   # no hands of its own: his hands are used
+		phone_node.show_ghost(true)
+		if phone_light:
+			phone_node.add_light(false)
+		phone_node.set_flash(flash_on)
+	if phone_node != null:
+		phone_node.visible = on
+
+# the flash of his phone (the lamp on the back of it, and the light when this phone has its own)
+func set_flash(on: bool) -> void:
+	flash_on = on
+	if phone_node != null:
+		phone_node.set_flash(on)
+
+# where the phone is, in model space: out in front of his eyes, following where he looks.
+# The eye is the real eye of the head (where the head ends up when the torso leans and the head tilts: eye_model, set in _process),
+# and the phone turns with the head, so it never ends up inside his body.
+func _phone_basis() -> Basis:
+	return Basis(Vector3.RIGHT, look_total)
+
+func _phone_center() -> Vector3:
+	return eye_model + _phone_basis() * Vector3(0.0, PhoneScript.HELD_POS.y, -PhoneScript.HELD_POS.z)
+
+func _phone_hand(out: float) -> Vector3:
+	return _phone_center() + _phone_basis() * Vector3(out * PhoneScript.HAND_X, PhoneScript.HAND_Y, -PhoneScript.HAND_Z)
+
 func set_shirt_color(c: Color) -> void:
 	shirt_color = c
 	_apply_shirt()
@@ -584,6 +625,7 @@ func _process(delta: float) -> void:
 	var look_down := -look_s * look_k   # the model faces +Z, so "nod forward" is a positive turn about X here
 	var look_lean := clampf(look_down * 0.5, -0.3, 0.55)
 	var look_head := clampf(look_down - look_lean, -0.9, 0.9)
+	look_total = look_lean + look_head
 	var body_pivot: Vector3 = rest["Body"] + Vector3(0.0, BODY_BOTTOM * squish, 0.0)
 
 	# feet: alternating arcs (they stay on the floor when crouching); when rolling the knees are pulled up
@@ -613,8 +655,18 @@ func _process(delta: float) -> void:
 		pos.y -= HAND_DROP * squish
 		pos += Vector3(-out * 0.12, -0.08, 0.26) * tuck
 		pos = body_pivot + Basis(Vector3.RIGHT, look_lean) * (pos - body_pivot)   # the arms hang from the leaning torso
+		if phone_k > 0.001:
+			pos = pos.lerp(_phone_hand(out), phone_k)   # both hands on the phone
 		(parts[n] as Node3D).rotation = Vector3.ZERO   # (they must come back out of the fall's rotation)
 		(parts[n] as Node3D).position = pos
+
+	# the phone itself (not while he is rolling or lying on the floor)
+	var phone_wanted := phone_on and stance < 2 and not ragdoll
+	phone_k = move_toward(phone_k, 1.0 if phone_wanted else 0.0, delta * 6.0)
+	if phone_node != null:
+		phone_node.visible = phone_wanted
+		if phone_wanted:
+			phone_node.transform = Transform3D(_phone_basis() * Basis(Vector3.UP, PI), _phone_center())
 
 	# body: hop, squash and stretch, lean, breathing. Crouching / tucking squashes ONLY this (the torso), keeping its bottom where it was.
 	var bob := absf(cos(phase)) * BODY_BOB * k
@@ -639,6 +691,8 @@ func _process(delta: float) -> void:
 	roll.x = clampf(roll.x, -HEAD_MAX, HEAD_MAX)
 	head.rotation = Vector3(pitch.x + 0.5 * tuck + look_lean + look_head, 0.0, roll.x)
 	head.position = rest["Head"] + Vector3(0.0, head_y.x - TORSO_DROP * squish - 0.12 * tuck + 0.55 * (cos(lean_all) - 1.0), sin(lean_all) * 0.55 + clampf(head_z.x, -0.15, 0.15) + 0.1 * tuck)
+	# his eye: 0.6 m above the base of the head, turned with the head (the phone and the hands hold on to this)
+	eye_model = head.position + Basis(Vector3.RIGHT, look_total) * Vector3(0.0, 0.6, 0.0)
 
 	# the pieces have come off: the simulation (see _physics_process) decides where they are
 	if ragdoll:

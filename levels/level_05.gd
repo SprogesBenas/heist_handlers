@@ -54,6 +54,42 @@ const HIDING_SPOTS := [
 	{"cell": Vector2i(37, 19), "yaw": 0},
 ]
 
+# furniture and clutter (see scripts/props.gd for the sizes): wardrobe, water_dispenser, mop, water_bucket, trash_bin.
+#   cell  = the map cell (column, row) the prop stands in
+#   wall  = the side of that cell its back is against: N, E, S or W. That side MUST be a wall, so nothing floats in a room
+#   along = optional: slide it along that wall in metres (a cell is 2 m wide; + = east on N/S walls, + = south on E/W walls)
+# tools/check_levels.py makes sure nothing blocks a door, the guard's route, a camera, the start, the target or a hiding box.
+const PROPS := [
+	# accounting
+	{"type": "wardrobe", "cell": Vector2i(6, 9), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(11, 12), "wall": "E"},
+	# HR
+	{"type": "wardrobe", "cell": Vector2i(13, 8), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(18, 12), "wall": "E"},
+	# legal
+	{"type": "water_dispenser", "cell": Vector2i(24, 10), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(30, 12), "wall": "E"},
+	# security
+	{"type": "wardrobe", "cell": Vector2i(32, 9), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(37, 12), "wall": "E"},
+	# storeroom
+	{"type": "wardrobe", "cell": Vector2i(8, 26), "wall": "S"},
+	{"type": "mop", "cell": Vector2i(11, 22), "wall": "E", "along": 0.35},
+	{"type": "water_bucket", "cell": Vector2i(11, 22), "wall": "E", "along": -0.3},
+	# lab
+	{"type": "water_dispenser", "cell": Vector2i(16, 19), "wall": "N"},
+	{"type": "trash_bin", "cell": Vector2i(18, 24), "wall": "E"},
+	# executive office
+	{"type": "wardrobe", "cell": Vector2i(37, 22), "wall": "E"},
+	{"type": "trash_bin", "cell": Vector2i(30, 26), "wall": "S"},
+	# hallways
+	{"type": "water_dispenser", "cell": Vector2i(22, 12), "wall": "E"},
+	{"type": "water_dispenser", "cell": Vector2i(2, 25), "wall": "W"},
+	{"type": "trash_bin", "cell": Vector2i(10, 2), "wall": "N"},
+	{"type": "mop", "cell": Vector2i(16, 30), "wall": "S", "along": 0.35},
+	{"type": "water_bucket", "cell": Vector2i(16, 30), "wall": "S", "along": -0.3},
+]
+
 const GUARD_WAYPOINTS := [
 	Vector2i(3, 4), Vector2i(21, 4), Vector2i(27, 4), Vector2i(27, 9),
 	Vector2i(27, 4), Vector2i(40, 4), Vector2i(40, 16), Vector2i(34, 16),

@@ -30,6 +30,16 @@ const SHOVE_DECEL := 9.0           # m/s² a shove fades out by (floor friction)
 const SHOVE_MAX := 7.0             # m/s
 enum Stance { STAND, CROUCH, ROLL, STUMBLE }
 const MOUSE_SENS := 0.0025
+signal sab_ended(type: int, failed: bool)   # a sabotage event on the Runner is over (sabotage.gd logs it)
+const Sab := preload("res://scripts/sabotage.gd")
+const PhoneScript := preload("res://scripts/phone.gd")   # your phone: P to raise it, arrow keys to use it (does nothing yet)
+const QTE_TIME := 2.2         # the sneeze: this long to press SPACE...
+const QTE_PRESSES := 5        # ...this many times
+# --- one body for everybody (the Runner, the lobby, and the Handlers when they stand up all use these) ---
+const HEAD_HEIGHT := 1.6
+const EYE_OFFSET := -0.25          # the camera sits this far below HEAD_HEIGHT, so the eyes are at 1.35 m everywhere
+const FOV := 75.0                  # vertical field of view of every walking camera
+const STAND_EYE := HEAD_HEIGHT + EYE_OFFSET   # 1.35 m
 const SEND_INTERVAL := 1.0 / 30.0
 
 # true = this is just a "ghost" of the Runner shown to Handlers
@@ -46,13 +56,28 @@ var send_timer := 0.0
 
 # hiding in a box (see hiding_box.gd)
 const HidingBoxScript := preload("res://scripts/hiding_box.gd")
-const HEAD_HEIGHT := 1.6
 var body_mesh: Node3D          # the character (CharacterRig) or, if the model is missing, a plain capsule
 var rig = null
 var hiding_box: Node = null
 var stamina := STAMINA_MAX
 var exhausted := false
 var stance := Stance.STAND
+# sabotage events on the Runner
+var sab_flicker := 0.0       # flashlight flickers
+var flick_user_on := true    # what the flashlight would be without the flicker (F still works)
+var flick_phase := 0.0
+var sab_invert := 0.0        # migraine: movement and mouse inverted
+var qte_active := false      # the sneeze quick-time event
+var qte_time := 0.0
+var qte_presses := 0
+var qte_box: VBoxContainer
+var qte_bar: ProgressBar
+var phone: Node3D
+var phone_announced := false   # what the other players have been told about my phone
+var flash_announced := false   # ...and about its flash (waiting room only, in a heist the Handlers get it from the runner state)
+var _remote_flash := false     # (on the copy of the Runner that the Handlers see) his flash
+var phone_ghost: Node3D        # (on the copy of the Runner that the Handlers see) his phone in front of him
+var shake := 0.0
 var move_dir := Vector3.ZERO     # the way he was last moving (a roll goes this way and can't be steered)
 var roll_dir := Vector3.ZERO
 var roll_left := 0.0
@@ -71,9 +96,13 @@ var _saved_layer := 0
 var _saved_mask := 0
 
 func _ready() -> void:
+	camera.keep_aspect = Camera3D.KEEP_HEIGHT
+	camera.fov = FOV
+	camera.cull_mask = 1048575 & ~8   # visibility layer 4 holds the laser beams: the Runner can never see them
 	# the character model (assets/character_teen.glb); if it is missing a plain capsule is used
 	var r := CharacterRig.new()
 	add_child(r)
+	r.phone_light = false   # the phone's light is the player's flashlight (it sits on the phone, see phone.attach_light)
 	if r.build():
 		rig = r
 		body_mesh = r
@@ -117,6 +146,33 @@ func _ready() -> void:
 	hint_label.visible = false
 	hint_layer.add_child(hint_label)
 
+	# the sneeze quick-time event, bottom of the screen
+	qte_box = VBoxContainer.new()
+	qte_box.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	qte_box.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	qte_box.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	qte_box.offset_top = -170.0
+	qte_box.offset_bottom = -110.0
+	qte_box.visible = false
+	var qte_label := Label.new()
+	qte_label.text = "AAA-AAA... SNEEZE! Mash SPACE to hold it in!"
+	qte_label.add_theme_font_size_override("font_size", 34)
+	qte_label.add_theme_color_override("font_outline_color", Color.BLACK)
+	qte_label.add_theme_constant_override("outline_size", 10)
+	qte_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	qte_box.add_child(qte_label)
+	qte_bar = ProgressBar.new()
+	qte_bar.show_percentage = false
+	qte_bar.max_value = float(QTE_PRESSES)
+	qte_bar.custom_minimum_size = Vector2(420, 22)
+	qte_box.add_child(qte_bar)
+	hint_layer.add_child(qte_box)
+
+	phone = PhoneScript.new()
+	camera.add_child(phone)
+	phone.build()
+	phone.attach_light(flashlight, true)   # the flashlight is the flash of the phone: it shines from the back of it
+
 	# stamina bar, bottom-left above the microphone meter
 	stamina_bar = ProgressBar.new()
 	stamina_bar.show_percentage = false
@@ -132,29 +188,201 @@ func _ready() -> void:
 	stamina_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hint_layer.add_child(stamina_bar)
 
-const CAM_LEAN_SCALE := 0.4        # how much of the character's head movement the camera copies (all of it would put the camera through the wall in front of him)
-var eye_base := Vector3.ZERO      # where the camera sits in the head when he looks straight ahead (the waiting room lowers it a bit)
+# The camera is the character's eye. When he looks up or down his torso leans (about the hips) and his head tilts (about its base),
+# see character_rig.gd: looking down the eye goes forward and down, looking up it goes back (and a little down).
+# These numbers are the character's own measurements (the head's base is 0.55 m above the hips, the eye 0.6 m above the head's base),
+# so the camera and the character's head always end up in the same place.
+const EYE_BODY_LEVER := 0.55       # hips -> base of the head
+const EYE_HEAD_LEVER := 0.6        # base of the head -> eye
+const EYE_RADIUS := 0.22           # the camera is treated as a ball this big: it stops this far from walls (more than the near plane needs)
+var eye_base := Vector3(0.0, EYE_OFFSET, 0.0)   # where the camera sits in the head when he looks straight ahead
 var _lean_k := 1.0
+var _eye_fit := 1.0                # 1 = the camera is where the lean puts it, less = held back by a wall
+var _eye_ball := SphereShape3D.new()
 
-# Where the eye ends up when he looks up or down. The character's torso leans and his head tilts about its base (see character_rig.gd);
-# this is the same movement for the eye, shrunk by CAM_LEAN_SCALE. Looking down: forward and down. Looking up: back and a little down.
+# How far the eye moves from its straight-ahead spot when the head is pitched: x = 0, y = up/down, z = forward (-Z) / back (+Z).
+# This is in the BODY's frame (it only turns with the yaw, not with the pitch).
 func _eye_lean_offset(pitch: float) -> Vector3:
 	var down := -pitch
-	var lean := clampf(down * 0.5, -0.3, 0.55)
+	var lean := clampf(down * 0.5, -0.3, 0.55)               # the same split between torso lean and head tilt as the character
 	var tilt := lean + clampf(down - lean, -0.9, 0.9)
-	var fwd := 0.55 * sin(lean) + 0.85 * sin(tilt)
-	var dy := 0.55 * (cos(lean) - 1.0) + 0.85 * (cos(tilt) - 1.0)
-	return Vector3(0.0, dy * CAM_LEAN_SCALE, -clampf(fwd * CAM_LEAN_SCALE, -0.45, 0.38))   # (forward is -Z)
+	var fwd := EYE_BODY_LEVER * sin(lean) + EYE_HEAD_LEVER * sin(tilt)
+	var dy := EYE_BODY_LEVER * (cos(lean) - 1.0) + EYE_HEAD_LEVER * (cos(tilt) - 1.0)
+	return Vector3(0.0, dy, -fwd)
 
 func _process(delta: float) -> void:
+	_eye_ball.radius = EYE_RADIUS
 	# the character leans and tilts his head with where he looks (for the Handlers' copy, building.gd sets the head's pitch)
 	if rig != null:
 		rig.look_pitch = head.rotation.x
 	# ...and the camera moves with his head (not while rolling, lying down or hiding: those have their own camera movement)
+	# The flashlight is the phone's flash: no phone in your hand, no light.
+	if not is_remote:
+		if (phone == null or not phone.is_open) and (flashlight.visible or flick_user_on):
+			flashlight.visible = false
+			flick_user_on = false
+		if phone != null:
+			phone.set_flash(flashlight.visible)
 	_lean_k = move_toward(_lean_k, 1.0 if (stance < Stance.ROLL and hiding_box == null) else 0.0, delta * 6.0)
+	eye_base.y = 0.0 if (hiding_box != null or ghost_hidden) else EYE_OFFSET   # (in a box the eyes stay at the peek holes)
 	var pitch := head.rotation.x
-	var off := Basis(Vector3.RIGHT, -pitch) * (_eye_lean_offset(pitch) * _lean_k)   # (the camera is a child of the tilted head)
-	camera.position = eye_base + off
+	var d := _eye_lean_offset(pitch) * _lean_k
+	# The camera is a child of the pitched head, so the eye's spot (given in the body's frame) has to be turned back by the pitch.
+	# (Both the straight-ahead spot and the lean: turning only the lean left the eye drifting the wrong way.)
+	var to_head := Basis(Vector3.RIGHT, -pitch)
+	var local_from := to_head * eye_base
+	var local_to := to_head * (eye_base + d)
+	var fit := 1.0
+	if d.length() > 0.03 and is_inside_tree():
+		# Walls, furniture, the floor: the eye may not go into them. A ball the size of the camera's view is moved from the
+		# straight-ahead eye to where the lean wants it; where it stops, the camera stops (a thin line could slip past a corner).
+		var gt := head.global_transform
+		var from_w := gt * local_from
+		var to_w := gt * local_to
+		var space := get_world_3d().direct_space_state
+		var qp := PhysicsShapeQueryParameters3D.new()
+		qp.shape = _eye_ball
+		qp.transform = Transform3D(Basis.IDENTITY, from_w)
+		qp.collision_mask = 1
+		qp.exclude = [get_rid()]
+		if not space.intersect_shape(qp, 1).is_empty():
+			fit = 0.0                                          # already touching something: no lean at all
+		else:
+			qp.motion = to_w - from_w
+			var res := space.cast_motion(qp)
+			if res.size() >= 1:
+				fit = clampf(res[0], 0.0, 1.0)
+	if fit < _eye_fit:
+		_eye_fit = fit                                         # something is in the way: stop at once, never see through it
+	else:
+		_eye_fit = move_toward(_eye_fit, fit, delta * 4.0)     # the way is free again: ease out
+	local_to = local_from.lerp(local_to, _eye_fit)
+	camera.position = local_to
+	if not is_remote:
+		if phone != null and phone.is_open != phone_announced:
+			phone_announced = phone.is_open   # the Handlers see him holding it (his feed and the cameras)
+			Net.send_event("phone:%d" % multiplayer.get_unique_id(), 1.0 if phone_announced else 0.0)   # (the lobby needs to know whose phone)
+		if lobby_mode and flashlight.visible != flash_announced:
+			flash_announced = flashlight.visible
+			Net.send_event("flash:%d" % multiplayer.get_unique_id(), 1.0 if flash_announced else 0.0)   # (the lobby shows the flash on his avatar's phone)
+		_sab_tick(delta)
+		if shake > 0.0:
+			camera.position += Vector3(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0), 0.0) * shake * 0.05
+
+# ---------- sabotage events (phase 9, started by sabotage.gd) ----------
+func sab_start(type: int) -> void:
+	match type:
+		Sab.FLICKER:
+			if sab_flicker <= 0.0:
+				flick_user_on = flashlight.visible
+				sab_flicker = 8.0
+		Sab.INVERT:
+			sab_invert = 6.0
+		Sab.SNEEZE:
+			phone.close()   # the phone goes away, the sneeze is coming
+			qte_active = true
+			qte_time = QTE_TIME
+			qte_presses = 0
+			qte_bar.value = 0.0
+			qte_box.visible = true
+
+func sab_clear_all() -> void:
+	if sab_flicker > 0.0:
+		flashlight.visible = flick_user_on
+	sab_flicker = 0.0
+	sab_invert = 0.0
+	qte_active = false
+	qte_box.visible = false
+	AudioServer.set_bus_volume_db(0, 0.0)
+	camera.rotation.z = 0.0
+
+func _sab_tick(delta: float) -> void:
+	shake = maxf(shake - delta * 2.0, 0.0)
+	if sab_flicker > 0.0:
+		sab_flicker -= delta
+		flick_phase -= delta
+		if flick_phase <= 0.0:
+			flick_phase = randf_range(0.04, 0.28)
+			flashlight.visible = flick_user_on and randf() > 0.45
+		if sab_flicker <= 0.0:
+			flashlight.visible = flick_user_on
+			sab_ended.emit(Sab.FLICKER, false)
+	if sab_invert > 0.0:
+		sab_invert -= delta
+		camera.rotation.z = sin(Time.get_ticks_msec() / 250.0) * 0.12
+		if sab_invert <= 0.0:
+			camera.rotation.z = 0.0
+			sab_ended.emit(Sab.INVERT, false)
+	if qte_active:
+		qte_time -= delta
+		if qte_time <= 0.0:
+			_qte_end(false)
+
+func _qte_press() -> void:
+	qte_presses += 1
+	qte_bar.value = float(qte_presses)
+	if qte_presses >= QTE_PRESSES:
+		_qte_end(true)
+
+func _qte_end(held_it: bool) -> void:
+	qte_active = false
+	qte_box.visible = false
+	_deafen(0.45)   # holding a sneeze in or letting it out: you can't hear a thing for a moment
+	if held_it:
+		sab_ended.emit(Sab.SNEEZE, false)
+		return
+	shake = 0.6   # ACHOO: the camera jerks and every guard nearby hears it
+	head.rotation.x = clampf(head.rotation.x + 0.2, deg_to_rad(-85), deg_to_rad(85))
+	var b := get_parent()
+	if b != null and b.has_method("_on_loud"):
+		b._on_loud()
+	sab_ended.emit(Sab.SNEEZE, true)
+
+# everything goes quiet for a moment, then comes back
+func _deafen(secs: float) -> void:
+	AudioServer.set_bus_volume_db(0, -60.0)
+	var t := create_tween()
+	t.tween_interval(secs)
+	t.tween_method(func(db: float): AudioServer.set_bus_volume_db(0, db), -60.0, 0.0, 0.25)
+
+func _exit_tree() -> void:
+	AudioServer.set_bus_volume_db(0, 0.0)
+
+# the Handlers' copy of the Runner: show / hide the phone he is holding up
+func set_phone_visible(on: bool) -> void:
+	if phone_ghost == null:
+		phone_ghost = PhoneScript.new()
+		camera.add_child(phone_ghost)
+		phone_ghost.build(true, 2, true)   # layer 2: only the Runner's feed (the first-person view) sees this one
+		phone_ghost.attach_light(flashlight, true)   # his flashlight shines from the back of his phone
+	phone_ghost.show_ghost(on)
+	if rig != null:
+		rig.set_phone(on)   # ...and the character holds one in his hands for the camera tiles
+	_apply_remote_flash()
+
+# the Handlers' copy of the Runner: his phone's flash is on / off (the lit area, and the lamp on the back of the phone)
+func set_flash_visible(on: bool) -> void:
+	_remote_flash = on
+	_apply_remote_flash()
+
+func _apply_remote_flash() -> void:
+	var on := _remote_flash and phone_ghost != null   # (the light sits on the phone: no phone, no flash)
+	flashlight.visible = on
+	if phone_ghost != null:
+		phone_ghost.set_flash(on)
+	if rig != null:
+		rig.set_flash(on)
+
+# the phone gets its keys first (before the mic threshold arrows and everything else)
+func _input(event: InputEvent) -> void:
+	if is_remote or input_locked or phone == null:
+		return
+	if event is InputEventKey and event.pressed and not event.echo:
+		if phone.is_open and phone.handle_key(event):   # arrows, typing in the chat, the games, Esc
+			get_viewport().set_input_as_handled()
+		elif event.physical_keycode == KEY_P and stance != Stance.STUMBLE:
+			phone.toggle()   # raise / put away the phone
+			get_viewport().set_input_as_handled()
 
 func _unhandled_input(event: InputEvent) -> void:
 	if input_locked:
@@ -162,14 +390,24 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		if stance == Stance.STUMBLE:
 			return   # lying on the floor: he can't look around
-		rotate_y(-event.relative.x * MOUSE_SENS)
-		head.rotate_x(-event.relative.y * MOUSE_SENS)
+		var inv := -1.0 if sab_invert > 0.0 else 1.0   # migraine
+		rotate_y(-event.relative.x * MOUSE_SENS * inv)
+		head.rotate_x(-event.relative.y * MOUSE_SENS * inv)
 		head.rotation.x = clampf(head.rotation.x, deg_to_rad(-85), deg_to_rad(85))
 	elif event is InputEventKey and event.pressed and not event.echo:
+		if qte_active and event.physical_keycode == KEY_SPACE:
+			_qte_press()
+			get_viewport().set_input_as_handled()
+			return
 		if stance == Stance.STUMBLE and event.physical_keycode != KEY_ESCAPE:
 			return   # nothing but Esc works while he's down
 		if event.physical_keycode == KEY_F:
-			flashlight.visible = not flashlight.visible
+			if phone == null or not phone.is_open:
+				pass   # the flash is the phone's: take the phone out first (P)
+			elif sab_flicker > 0.0:
+				flick_user_on = not flick_user_on
+			else:
+				flashlight.visible = not flashlight.visible
 		elif event.physical_keycode == KEY_E:
 			if hiding_box != null:
 				_exit_hiding()
@@ -469,6 +707,10 @@ func _physics_process(delta: float) -> void:
 		if Input.is_physical_key_pressed(KEY_A): input_dir.x -= 1
 		if Input.is_physical_key_pressed(KEY_D): input_dir.x += 1
 
+	if phone != null and phone.captures_keys():
+		input_dir = Vector2.ZERO   # typing in the chat / playing a game
+	if sab_invert > 0.0:
+		input_dir = -input_dir   # migraine
 	var direction := (transform.basis * Vector3(input_dir.x, 0, input_dir.y)).normalized()
 	var moving := input_dir != Vector2.ZERO
 	if moving:
