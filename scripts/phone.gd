@@ -34,7 +34,7 @@ const FIT_GAP := 0.05                  # metres between the phone and the surfac
 const FIT_MIN := 0.12                  # the phone never comes closer to the camera than this fraction of its normal distance
 const BOX_WALL_GAP := 0.04
 # the phone's flash (the flashlight is the phone's flash): a little lamp on the BACK of the phone, near the top, pointing away from you
-const FLASH_POS := Vector3(0.075, 0.14, -0.016)   # in the phone's own space (-Z = out of the back)
+const FLASH_POS := Vector3(-0.075, 0.14, -0.016)   # in the phone's own space (-Z = out of the back)
 const FLASH_TILT := 8.0                            # degrees: the held phone is tilted back this much, the beam is turned back to level
 # both hands hold the phone by its sides (the hands are the character's hand cubes). In the phone's own space: +Z towards you.
 const TEEN_MODEL := "res://assets/character_teen.glb"
