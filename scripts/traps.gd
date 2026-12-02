@@ -16,12 +16,20 @@ const TRIGGER_HALF := 0.3    # how close to the beam counts as touching it (metr
 const FLASH_TIME := 1.5      # a trap that went off is visible to everybody for this long
 const MIN_SPACING := 4       # cells between two traps
 const MIN_FROM_START := 5    # cells from the elevator
+const CLEAR_DOOR := 2        # a trap never covers a cell closer than this many cells to a door (so you are never trapped the moment a door opens)
+const CLEAR_BOX := 2         # ...nor to a hiding box (so leaving a box never sets off an alarm); counted in cells, diagonals included
+# No Eyes in the team (fewer than 3 players): the Runner has to manage alone, with a weaker tool. Lasers and tripwires close to
+# him become visible to him (and in his feed). The phone's flash lights up further, so he can see them from a little further away.
+const SOLO_REVEAL := 4.0     # metres
+const SOLO_REVEAL_FLASH := 8.0
 
 var building: Node
 var traps: Array = []        # {pos, axis, cd, flash, meshes}
+var solo_reveal := false     # true when there is no Eyes player
 
 func setup(b: Node, count: int) -> void:
 	building = b
+	solo_reveal = not Net.roles.values().has("Eyes")
 	var map: Array = b.MAP
 	var start := Vector2i(-100, -100)
 	for r in map.size():
@@ -54,7 +62,7 @@ func setup(b: Node, count: int) -> void:
 			if h <= 3 and _is_wall(map, c, r - 1) and _is_wall(map, c, r1 + 1) and _open_col(map, c - 1, r, r1) and _open_col(map, c + 1, r, r1):
 				candidates.append({"cx": c + 0.5, "cy": r + h / 2.0, "axis": 1, "len": h * CELL})   # beam along z
 	if count < 0:
-		count = clampi(candidates.size() / 8, 2, 5)
+		count = clampi(candidates.size() / 16, 2, 5)
 	var rng := RandomNumberGenerator.new()
 	rng.seed = Net.heist_seed + 4242
 	for i in range(candidates.size() - 1, 0, -1):   # the same shuffle on every machine
@@ -62,10 +70,21 @@ func setup(b: Node, count: int) -> void:
 		var tmp = candidates[i]
 		candidates[i] = candidates[j]
 		candidates[j] = tmp
+	# cells where a trap must keep away: every door, and every hiding box of the level (also the ones not used in this heist)
+	var keep_away: Array = []   # {cell: Vector2i, dist: int}
+	for r in map.size():
+		var drow: String = map[r]
+		for c in drow.length():
+			if drow[c] == "D":
+				keep_away.append({"cell": Vector2i(c, r), "dist": CLEAR_DOOR})
+	for spot in b.level.get("HIDING_SPOTS", []):
+		keep_away.append({"cell": spot["cell"], "dist": CLEAR_BOX})
 	var chosen: Array = []
 	for cand in candidates:
 		if chosen.size() >= count:
 			break
+		if _too_near(cand, keep_away):
+			continue
 		if absf(cand["cx"] - start.x - 0.5) + absf(cand["cy"] - start.y - 0.5) < MIN_FROM_START:
 			continue
 		var too_close := false
@@ -77,6 +96,25 @@ func setup(b: Node, count: int) -> void:
 		chosen.append(cand)
 	for i in chosen.size():
 		_build_trap(chosen[i], i)
+
+# does the trap's beam cover a cell that is closer than allowed to a door or a box?
+func _too_near(cand: Dictionary, keep_away: Array) -> bool:
+	var half := float(cand["len"]) / CELL / 2.0
+	var cells: Array = []
+	if int(cand["axis"]) == 0:
+		var row := int(floor(float(cand["cy"])))
+		for c in range(int(floor(float(cand["cx"]) - half)), int(ceil(float(cand["cx"]) + half))):
+			cells.append(Vector2i(c, row))
+	else:
+		var col := int(floor(float(cand["cx"])))
+		for r in range(int(floor(float(cand["cy"]) - half)), int(ceil(float(cand["cy"]) + half))):
+			cells.append(Vector2i(col, r))
+	for k in keep_away:
+		var kc: Vector2i = k["cell"]
+		for tc in cells:
+			if maxi(absi(tc.x - kc.x), absi(tc.y - kc.y)) < int(k["dist"]):
+				return true
+	return false
 
 func _is_wall(map: Array, c: int, r: int) -> bool:
 	if r < 0 or r >= map.size():
@@ -146,6 +184,14 @@ func _physics_process(delta: float) -> void:
 			if float(t["flash"]) <= 0.0:
 				for m in t["meshes"]:
 					(m as MeshInstance3D).layers = IR_LAYER   # invisible again
+	if solo_reveal and building != null:
+		var reach := SOLO_REVEAL_FLASH if building.runner_light else SOLO_REVEAL
+		for t in traps:
+			if float(t["flash"]) > 0.0:
+				continue
+			var near: bool = (building.runner_pos - (t["pos"] as Vector3)).length() < reach + float(t["len"]) / 2.0
+			for m in t["meshes"]:
+				(m as MeshInstance3D).layers = (1 | IR_LAYER) if near else IR_LAYER
 	# only the host decides (it owns the alarm points and the guards)
 	if building == null or not multiplayer.is_server() or building.won or building.runner_hidden:
 		return

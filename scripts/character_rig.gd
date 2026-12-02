@@ -15,6 +15,21 @@ extends Node3D
 const MODEL_PATH := "res://assets/character_teen.glb"
 const PhoneScript := preload("res://scripts/phone.gd")
 const VISIBLE_LAYER := 4          # visibility layer 3: the cameras see him, the Runner's own view doesn't
+const FaceScript := preload("res://scripts/face.gd")
+
+# --- the face (scripts/face.gd). Whose face it is = face_id (a peer id, see set_face_owner) ---
+const TALK_FLOOR := 0.04          # voice level (0..1) below which the mouth stays shut
+const TALK_FULL := 0.2            # ...and from which it moves fully
+const FLAP_SPEED := 20.0          # how fast the mouth flaps (radians per second) when talking quietly...
+const FLAP_SPEED_LOUD := 14.0     # ...plus this much more when shouting
+const RED_FROM := 0.6             # voice level where the face starts to go red (0.667 = the game's "loud" threshold of -30 dB)
+const RED_FULL := 0.95            # ...and where it is as red as it gets
+const RED_AMOUNT := 0.5           # how far the skin goes towards red at the most ("slightly red")
+const RED_COLOR := Color(0.95, 0.18, 0.15)
+const RED_IN := 3.0               # per second: how fast he turns red...
+const RED_OUT := 0.8              # ...and how slowly it fades again
+const BLINK_TIME := 0.14          # seconds a blink takes
+const BLINK_EVERY := Vector2(2.0, 5.0)   # seconds between blinks
 
 # --- walking (metres) ---
 const STRIDE_WALK := 1.3          # distance of one full step cycle (both feet) when walking
@@ -35,7 +50,7 @@ const HEAD_MAX := 0.7             # the head never tilts more than this
 const HEAD_SLIDE := 0.05          # how far the head also slides back / forward (metres per m/s of speed change)
 const SPRINT_SPEED := 6.5
 
-const ROLL_TIME := 1.0            # seconds a roll takes. KEEP EQUAL TO ROLL_DISTANCE / ROLL_SPEED in player.gd
+const ROLL_TIME := 0.5            # seconds a roll takes. KEEP EQUAL TO ROLL_DISTANCE / ROLL_SPEED in player.gd
 const CROUCH_SCALE := 0.55        # the torso is this tall when crouched (1.0 = standing)
 const TUCK_SCALE := 0.5           # ...and when tucked into a roll
 const TUMBLE_HEIGHT := 0.65       # he rolls around this height
@@ -76,6 +91,16 @@ var asleep := false
 var shirt_color := Color(-1, -1, -1)   # r < 0 = not set: keep the colour from the model
 var stance := 0                   # 0 stand, 1 crouch, 2 roll, 3 stumble (same numbers as player.gd)
 var tween: Tween
+# the face
+var face: FaceDecor
+var face_id := 0                  # peer id of the player whose face this is (0 = the default face, silent)
+var face_talk := 0.0              # how loud he talks right now (0..1, smoothed)
+var face_red := 0.0               # 0..1: how red his face is
+var _skin_mat: StandardMaterial3D
+var _skin_base := Color(0.9, 0.75, 0.42)
+var _face_hash := 0
+var _blink_clock := 2.0
+var _blink_t := -1.0
 
 var last_pos := Vector3.ZERO
 var vel_s := Vector3.ZERO
@@ -97,6 +122,7 @@ var phone_k := 0.0                # 0..1: how much of the pose is the phone pose
 var phone_node: Node3D
 var phone_light := true           # false: the phone gets no light of its own (the Player copy brings it)
 var flash_on := false             # the phone's flash
+var _screen_img: Image            # the last picture of his phone screen (it is shown on the phone he holds)
 var look_total := 0.0             # how far the head is turned down by looking (torso lean + head tilt), radians; negative = looking up
 var eye_model := Vector3(0.0, 1.35, 0.0)   # where his eye is right now, in model space (it follows the leaning torso and the tilting head)
 
@@ -131,7 +157,74 @@ func build() -> bool:
 		rest[n] = (parts[n] as Node3D).position
 	last_pos = global_position
 	_apply_shirt()
+	_build_face()
 	return true
+
+# ---------- the face ----------
+# The face is a child of the Head node. The head gets its own copy of the skin material, so one face can go red without the others.
+func _build_face() -> void:
+	var head := parts.get("Head") as MeshInstance3D
+	if head == null:
+		return
+	var base := head.get_active_material(0)
+	_skin_mat = (base.duplicate() if base is StandardMaterial3D else StandardMaterial3D.new()) as StandardMaterial3D
+	_skin_base = _skin_mat.albedo_color
+	head.set_surface_override_material(0, _skin_mat)
+	face = FaceScript.new()
+	head.add_child(face)
+	_face_hash = 0
+	_refresh_face()
+
+# Whose face is this? Net keeps every player's face (and how loud he talks), so this is all a character needs to be told:
+# the face is then always the one he made in the wardrobe, and it follows his voice.
+func set_face_owner(id: int) -> void:
+	face_id = id
+	if not Net.faces_changed.is_connected(_refresh_face):
+		Net.faces_changed.connect(_refresh_face)
+	_refresh_face()
+
+func _refresh_face() -> void:
+	if face == null or not is_instance_valid(face):
+		return
+	var settings: Dictionary = Net.face_of(face_id) if face_id != 0 else FaceScript.default_face()
+	var head := parts.get("Head") as MeshInstance3D
+	var layers := head.layers if head != null else VISIBLE_LAYER
+	var h := hash([settings, layers])
+	if h == _face_hash:
+		return   # nothing changed for this face
+	_face_hash = h
+	face.rebuild(settings, _skin_base, layers, head.mesh if head != null else null)
+
+# every frame: the mouth follows his voice (louder = wider and faster), the face goes red when he is loud, and he blinks
+func _update_face(delta: float) -> void:
+	if face == null or not is_instance_valid(face):
+		return
+	var target := Net.talk_of(face_id) if face_id != 0 else 0.0
+	face_talk = lerpf(face_talk, target, clampf(delta * (18.0 if target > face_talk else 8.0), 0.0, 1.0))
+	var gate := smoothstep(TALK_FLOOR, TALK_FULL, face_talk)
+	var flap := 0.65 * (0.5 + 0.5 * sin(time * (FLAP_SPEED + FLAP_SPEED_LOUD * face_talk))) \
+		+ 0.35 * (0.5 + 0.5 * sin(time * 17.3 + 1.7))   # two waves, so it doesn't look like a machine
+	var amount := clampf(0.25 + 0.9 * face_talk, 0.0, 1.0)   # the louder, the wider it opens...
+	face.set_mouth(gate * amount * (0.4 + 0.6 * flap))        # ...and the more it moves (quiet: 0.4..1 of a small opening, loud: of a big one)
+	# red face
+	var want_red := smoothstep(RED_FROM, RED_FULL, face_talk)
+	var old_red := face_red
+	face_red = move_toward(face_red, want_red, delta * (RED_IN if want_red > face_red else RED_OUT))
+	if _skin_mat != null and absf(face_red - old_red) > 0.0005:
+		_skin_mat.albedo_color = _skin_base.lerp(RED_COLOR, face_red * RED_AMOUNT)
+	# blinking
+	_blink_clock -= delta
+	if _blink_t < 0.0 and _blink_clock <= 0.0:
+		_blink_t = 0.0
+		_blink_clock = randf_range(BLINK_EVERY.x, BLINK_EVERY.y)
+	if _blink_t >= 0.0:
+		_blink_t += delta
+		var u := _blink_t / BLINK_TIME
+		if u >= 1.0:
+			_blink_t = -1.0
+			face.set_blink(1.0)
+		else:
+			face.set_blink(1.0 - 0.92 * sin(u * PI))
 
 # ---------- shirt colour ----------
 # every character gets its own copy of the shirt material, so changing one shirt doesn't change everybody's
@@ -145,8 +238,16 @@ func set_phone(on: bool) -> void:
 		if phone_light:
 			phone_node.add_light(false)
 		phone_node.set_flash(flash_on)
+		if _screen_img != null:
+			phone_node.set_screen_image(_screen_img)
 	if phone_node != null:
 		phone_node.visible = on
+
+# a picture of what is on his phone screen arrived
+func set_phone_screen(img: Image) -> void:
+	_screen_img = img
+	if phone_node != null:
+		phone_node.set_screen_image(img)
 
 # the flash of his phone (the lamp on the back of it, and the light when this phone has its own)
 func set_flash(on: bool) -> void:
@@ -592,6 +693,7 @@ func _process(delta: float) -> void:
 		return
 	delta = clampf(delta, 0.0001, 1.0 / 30.0)
 	time += delta
+	_update_face(delta)
 	var vel := (global_position - last_pos) / delta
 	last_pos = global_position
 	if vel.length() > 30.0:

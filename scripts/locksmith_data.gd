@@ -71,16 +71,36 @@ func generate(seed_value: int, door_rooms: Dictionary, level: Dictionary) -> voi
 		for ch in _digit_set(code):
 			w.append(int(ch))
 		worn[id] = w
-		# notebook fallback: two random places of the code are readable
-		var keep := [0, 1, 2, 3]
-		_shuffle(keep, rng)
+		# notebook fallback (nobody plays the Locksmith). If a digit appears more than once in the code, the notebook shows where
+		# (5715 -> "5 _ _ 5"): with the worn keys that leaves only a few orders to try. Otherwise two random places are readable.
+		var show: Array = _repeated_places(code)
+		if show.is_empty():
+			var keep := [0, 1, 2, 3]
+			_shuffle(keep, rng)
+			show = keep.slice(0, 2)
 		var chars := PackedStringArray()
 		for p in 4:
-			chars.append(code[p] if keep.slice(0, 2).has(p) else "_")
+			chars.append(code[p] if show.has(p) else "_")
 		partial[id] = " ".join(chars)
 	order = ids.duplicate()
 	_shuffle(order, rng)
 	_make_docs(rng, level, used)
+
+# the places of the digit that is in the code most often, if it is in it more than once (5715 -> [0, 3]); otherwise []
+func _repeated_places(code: String) -> Array:
+	var best_digit := ""
+	var best_count := 1
+	for p in 4:
+		var n := code.count(code[p])
+		if n > best_count:
+			best_count = n
+			best_digit = code[p]
+	var out: Array = []
+	if best_digit != "":
+		for p in 4:
+			if code[p] == best_digit:
+				out.append(p)
+	return out
 
 # ---------- documents ----------
 func _make_docs(rng: RandomNumberGenerator, level: Dictionary, used: Dictionary) -> void:
@@ -336,7 +356,7 @@ func notebook_text() -> String:
 	var lines := PackedStringArray(["NOTEBOOK (the door codes, but half of every number is smudged)"])
 	for id in order:
 		lines.append("%s:   %s" % [rooms[id], partial[id]])
-	lines.append("Tip: the worn keys on a keypad are the digits in its code.")
+	lines.append("Tip: the worn keys on a keypad are the digits in its code. A number that repeats is written where it repeats.")
 	return "\n".join(lines)
 
 # ======================================================================

@@ -100,12 +100,17 @@ func close() -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	closed.emit()
 
+# a wrong code: say so, but do NOT lock the keypad: the next code can be typed at once (the Runner is on the clock)
 func show_wrong() -> void:
-	entry = ""
-	lock_time = 1.0
-	info.text = "WRONG CODE"
+	lock_time = 0.0
+	info.text = "WRONG CODE. Try the next one."
 	info.modulate = Color(1, 0.3, 0.3)
 	_refresh()
+
+func _reset_info() -> void:
+	if info.text.begins_with("WRONG"):
+		info.text = "Enter the 4-digit code. Esc to step back."
+		info.modulate = Color.WHITE
 
 func _process(delta: float) -> void:
 	lock_time = maxf(0.0, lock_time - delta)
@@ -119,6 +124,7 @@ func _on_key(t: String) -> void:
 		_enter()
 	elif entry.length() < 4:
 		entry += t
+		_reset_info()
 		_refresh()
 
 func _delete() -> void:
@@ -127,8 +133,10 @@ func _delete() -> void:
 
 func _enter() -> void:
 	if entry.length() == 4:
-		lock_time = 1.0
-		submitted.emit(door_id, entry)
+		var code := entry
+		entry = ""   # the entry is empty again at once: the next code can be typed while this one is being checked
+		_refresh()
+		submitted.emit(door_id, code)
 
 func _input(event: InputEvent) -> void:
 	if not visible or not (event is InputEventKey) or not event.pressed or event.echo:
@@ -145,6 +153,7 @@ func _input(event: InputEvent) -> void:
 		_enter()
 	elif event.unicode >= 48 and event.unicode <= 57 and entry.length() < 4:
 		entry += char(event.unicode)
+		_reset_info()
 		_refresh()
 
 func _refresh() -> void:

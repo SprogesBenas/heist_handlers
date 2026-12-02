@@ -5,6 +5,13 @@ const DOOR_MODEL_PATH := "res://assets/office_door.glb"
 const TargetScript := preload("res://scripts/target.gd")
 const HidingBoxScript := preload("res://scripts/hiding_box.gd")
 const PropsScript := preload("res://scripts/props.gd")
+const ScalingScript := preload("res://scripts/heist_scaling.gd")
+const SessionScript := preload("res://scripts/session.gd")
+const ElevatorScript := preload("res://scripts/elevator.gd")
+const VideoCallScript := preload("res://scripts/video_call.gd")
+# Preparation time: the Runner starts inside the elevator with the doors closed, the Handlers study their maps, cameras and documents.
+# Nothing moves (clock, guards, events) until the doors open. A level can set its own  const PREP_TIME := 45.0
+const PREP_TIME := 30.0
 const PlayerScene := preload("res://scenes/player.tscn")
 
 const CELL := 2.0
@@ -45,6 +52,13 @@ var sprint_alarmed := false         # this sprint already cost an alarm point
 var blocked_cells := {}             # cells (Vector2i) where a hiding box stands: the guard walks around them
 
 var has_target := false
+var has_decoy := false                 # the Runner carries a fake treasure (escaping with only that fails the heist)
+var decoys: Array = []                 # the fake treasures lying about in some rooms (nodes, same index on every machine)
+var prepping := true                   # the doors are closed, nothing has started yet
+var prep_left := PREP_TIME
+var elevator: Node3D = null
+var _prep_shown := -1
+var _props_used: Array = []
 var won := false
 var sabotage: Node
 var traps: Node          # lasers and tripwires (traps.gd)
@@ -79,6 +93,10 @@ var hacker_view = null
 var radio_last := {}
 var ring_stream: AudioStreamWAV = null
 var keypad = null
+var rocks_left := 0                   # the Runner's throwable rocks (only without an Eyes player): G throws one at the camera he looks at
+var rock_label: Label = null
+var _rock_msg_t := 0.0
+var notebook_panel: Control = null   # the Runner's notebook (only without a Locksmith): N opens and closes it, any time
 var door_rooms := {}
 var keypad_panels := {}   # door id -> the keypad on the wall next to it
 var lock_hint := Label.new()
@@ -87,9 +105,20 @@ var door_locked := {}   # door id -> true if it needs a code (level file: "locke
 var room = null
 var door_centers := {}
 var has_locksmith := false
+var has_eyes := false
+var heist_rng := RandomNumberGenerator.new()   # the random parts of a heist (which boxes and furniture, the guards' routes): same on every machine
+var player_count := 1
+var guard_speed_mult := 1.0
 
 func _ready() -> void:
 	_load_level()
+	if Net.heist_seed == 0:
+		heist_rng.randomize()
+	else:
+		heist_rng.seed = Net.heist_seed + 1313
+	player_count = maxi(Net.roles.size(), 1)
+	prep_left = float(level.get("PREP_TIME", PREP_TIME))
+	has_eyes = Net.roles.values().has("Eyes")
 	my_role = Net.roles.get(multiplayer.get_unique_id(), "Runner")
 	is_runner = my_role == "Runner"
 
@@ -120,7 +149,19 @@ func _ready() -> void:
 			# the right monitor: the Runner's grainy feed
 			var feed := preload("res://scripts/feed_view.gd").new()
 			room.right_vp.add_child(feed)
+			if SessionScript.is_active(Net.session):
+				feed.level = SessionScript.feed_quality(Net.session)   # the bodycam the team bought in the shop
 			feed.setup(ghost.get_node("Head/Camera3D"))
+			if not _other_handlers().is_empty():   # the video call goes under the feed, so the feed gets smaller (but stays the biggest picture)
+				feed.rect.anchor_left = 0.14
+				feed.rect.anchor_right = 0.86
+				feed.rect.anchor_top = 0.0
+				feed.rect.anchor_bottom = 0.72
+				feed.rect.offset_left = 0.0
+				feed.rect.offset_right = 0.0
+				feed.rect.offset_top = 0.0
+				feed.rect.offset_bottom = 0.0
+		_add_video_call()
 	
 	if my_role == "Hacker":
 		var rooms_list: Array = []
@@ -159,21 +200,30 @@ func _ready() -> void:
 	Net.door_state.connect(_on_remote_door)
 	Net.runner_state.connect(_on_runner_state)
 	Net.event_received.connect(_on_event)
+	Net.session_changed.connect(_refresh_end_label)
+	Net.phone_frame.connect(_on_phone_frame)
 	sabotage = preload("res://scripts/sabotage.gd").new()   # random sabotage events + the replay log (phase 9)
 	add_child(sabotage)
-	sabotage.setup(self, room, my_role, float(level.get("EVENT_RATE", 1.0)))
+	sabotage.setup(self, room, my_role, float(level.get("EVENT_RATE", 1.0)) * SessionScript.event_rate_factor(Net.session))
 
 func _process(delta: float) -> void:
+	if _rock_msg_t > 0.0:
+		_rock_msg_t -= delta
+		if _rock_msg_t <= 0.0:
+			_update_rock_label()
 	if not won:
 		if is_runner and player_node != null:
 			runner_pos = player_node.global_position
 			runner_light = player_node.flashlight.visible
-		clock += delta
-		if is_runner:
-			elapsed += delta
+		if prepping:
+			_update_prep(delta)   # nothing runs before the doors open: no clock, no guards, no events
+		else:
+			clock += delta
+			if is_runner:
+				elapsed += delta
 		if room != null:
 			room.set_time_left(maxf(HEIST_TIME - clock, 0.0))   # the clock on the desk
-		if clock >= HEIST_TIME and Net.is_online() and multiplayer.is_server():
+		if not prepping and clock >= HEIST_TIME and Net.is_online() and multiplayer.is_server():
 			_show_lose("Time ran out!")
 			Net.send_event("timeout", 0.0)
 			
@@ -185,10 +235,21 @@ func _process(delta: float) -> void:
 		head.rotation.x = lerpf(head.rotation.x, ghost_pitch, t)
 		
 func _unhandled_input(event: InputEvent) -> void:
+	# G: throw a rock (it knocks the camera or the guard you are looking at out for a few seconds)
+	if event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_G:
+		if is_runner and rock_label != null and not won and not prepping and rocks_left > 0 and not (keypad != null and keypad.visible):
+			_throw_rock()
+	# the notebook: N opens / closes it whenever the Runner wants (not only at a keypad)
+	if notebook_panel != null and event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_N:
+		if not won and not (keypad != null and keypad.visible):
+			notebook_panel.visible = not notebook_panel.visible
 	if won and event is InputEventKey and event.pressed and not event.echo:
 		if event.physical_keycode == KEY_R:
 			if Net.is_online():
-				Net.return_to_lobby()
+				if SessionScript.is_active(Net.session):
+					Net.goto_shop()   # the shop, then back to the waiting room
+				else:
+					Net.return_to_lobby()
 			else:
 				get_tree().reload_current_scene()
 
@@ -214,16 +275,20 @@ func _build() -> void:
 				"P":
 					_spawn_player(pos, c, r)
 					_make_escape(pos)
+					_make_elevator_room(c, r, pos)
 				"E": _make_elevator_tile(pos)   # fake elevator: looks like the start, does nothing
 				"T": _make_target(pos)
 				"l": _make_light_panel(pos)
 				"1", "2", "3", "4", "5", "6", "7", "8": cam_cells[int(row[c])] = Vector2i(c, r)
 	_make_hiding_boxes()
-	PropsScript.build_level(self, level.get("PROPS", []), MAP, CELL)   # wardrobes, water dispensers, mops... (see props.gd)
+	_props_used = ScalingScript.pick_props(level.get("PROPS", []), float(level.get("PROPS_KEEP", ScalingScript.PROPS_KEEP)), heist_rng)
+	PropsScript.build_level(self, _props_used, MAP, CELL)   # wardrobes, water dispensers, mops... (see props.gd)
+	_make_decoys()
 
 # ---------- hiding boxes ----------
 func _make_hiding_boxes() -> void:
-	for spot in level.get("HIDING_SPOTS", []):
+	var spots := ScalingScript.pick_subset(level.get("HIDING_SPOTS", []), float(level.get("HIDING_KEEP", ScalingScript.HIDING_KEEP)), ScalingScript.HIDING_MIN, heist_rng)
+	for spot in spots:
 		var cell: Vector2i = spot["cell"]
 		var box := HidingBoxScript.new()
 		box.position = Vector3((cell.x + 0.5) * CELL, 0.0, (cell.y + 0.5) * CELL)
@@ -423,11 +488,136 @@ func _spawn_player(pos: Vector3, c: int, r: int) -> void:
 				runner_id = id
 		if p.rig != null:
 			p.rig.set_shirt_color(Net.shirt_of(runner_id))   # the Handlers see the Runner in the shirt he picked in the lobby
+			p.rig.set_face_owner(runner_id)                  # ...with his own face (the mouth moves when he whispers, red when he is loud)
 		ghost_pos = p.position
 		ghost_yaw = p.rotation.y
 		ghost_pitch = 0.0
 
+# the Runner's elevator: a little room with doors that stay closed during the preparation time
+func _make_elevator_room(c: int, r: int, pos: Vector3) -> void:
+	var yaw := deg_to_rad(_start_yaw(c, r))
+	elevator = ElevatorScript.new()
+	add_child(elevator)
+	elevator.setup(pos, Vector3(-sin(yaw), 0.0, -cos(yaw)), CELL, WALL_HEIGHT)
+
+func _end_prep() -> void:
+	if not prepping:
+		return
+	prepping = false
+	if elevator != null:
+		elevator.open_doors()
+	_update_objective()
+
+func _update_prep(delta: float) -> void:
+	prep_left -= delta
+	if elevator != null:
+		elevator.set_countdown(prep_left)
+	var shown := ceili(maxf(prep_left, 0.0))
+	if shown != _prep_shown:
+		_prep_shown = shown
+		_update_objective()
+	if prep_left <= 0.0 and multiplayer.is_server():
+		Net.send_event("doors_open", 0.0)
+		_end_prep()
+	elif prep_left < -4.0:
+		_end_prep()   # (the host's message got lost)
+
+# ---------- the fake treasures ----------
+# Some rooms get a fake treasure that looks exactly like the real one. Picking one up changes nothing you can see, but escaping with
+# only fakes fails the heist. The plan (the Navigator) is the only thing that says where the real one is.
+func _make_decoys() -> void:
+	var rows := MAP.size()
+	var cols: int = MAP[0].length()
+	var comp := {}
+	var comps: Array = []
+	for r in rows:
+		for c in cols:
+			var cell := Vector2i(c, r)
+			if comp.has(cell) or _is_wall_or_door(c, r):
+				continue
+			var id := comps.size()
+			var cells: Array = []
+			var stack: Array = [cell]
+			comp[cell] = id
+			while not stack.is_empty():
+				var cur: Vector2i = stack.pop_back()
+				cells.append(cur)
+				for d in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
+					var n: Vector2i = cur + d
+					if n.x < 0 or n.y < 0 or n.x >= cols or n.y >= rows or comp.has(n) or _is_wall_or_door(n.x, n.y):
+						continue
+					comp[n] = id
+					stack.append(n)
+			comps.append(cells)
+	var skip := {}
+	for ch in ["P", "T"]:
+		var cc := _find_cell(ch)
+		if comp.has(cc):
+			skip[comp[cc]] = true
+	var rooms: Array = []
+	for i in comps.size():
+		if skip.has(i):
+			continue
+		var minx := 9999
+		var maxx := -1
+		var miny := 9999
+		var maxy := -1
+		for cell in comps[i]:
+			minx = mini(minx, cell.x)
+			maxx = maxi(maxx, cell.x)
+			miny = mini(miny, cell.y)
+			maxy = maxi(maxy, cell.y)
+		if comps[i].size() >= 4 and mini(maxx - minx + 1, maxy - miny + 1) >= 2:   # a room, not a hallway
+			rooms.append(i)
+	var want := mini(int(level.get("DECOY_COUNT", clampi(rooms.size() / 2, 2, 4))), rooms.size())
+	ScalingScript._shuffle(rooms, heist_rng)
+	var taken: Array = []   # cells where something already stands
+	for spot in level.get("HIDING_SPOTS", []):
+		taken.append(spot["cell"])
+	for spec in _props_used:
+		if spec.has("cell"):
+			taken.append(spec["cell"])
+	for r in rows:
+		for c in cols:
+			if MAP[r][c] == "D":
+				taken.append(Vector2i(c, r))
+	for k in want:
+		var cands: Array = []
+		for cell in comps[rooms[k]]:
+			if MAP[cell.y][cell.x] != ".":
+				continue
+			var ok := true
+			for t in taken:
+				if maxi(absi(t.x - cell.x), absi(t.y - cell.y)) < 2:
+					ok = false
+					break
+			if ok:
+				cands.append(cell)
+		if cands.is_empty():
+			continue
+		var cell: Vector2i = cands[heist_rng.randi_range(0, cands.size() - 1)]
+		var body = _make_treasure(Vector3((cell.x + 0.5) * CELL, 0.0, (cell.y + 0.5) * CELL))
+		var idx := decoys.size()
+		body.grabbed.connect(_on_decoy_grabbed.bind(idx))
+		decoys.append(body)
+		add_child(body)
+
+func _is_wall_or_door(c: int, r: int) -> bool:
+	return MAP[r][c] == "#" or MAP[r][c] == "D"
+
+func _on_decoy_grabbed(idx: int) -> void:
+	has_decoy = true
+	_update_objective()
+	Net.send_event("decoy", float(idx))   # the others only see it disappear: they cannot tell it was a fake
+
 func _make_target(pos: Vector3) -> void:
+	var body = _make_treasure(pos)
+	body.grabbed.connect(_on_target_grabbed)
+	target_body = body
+	add_child(body)
+
+# the yellow cube (the real treasure and the fakes look exactly the same)
+func _make_treasure(pos: Vector3) -> Node:
 	var mat := StandardMaterial3D.new()
 	mat.albedo_color = Color(1.0, 0.85, 0.1)
 	var size := Vector3(0.5, 0.5, 0.5)
@@ -444,9 +634,7 @@ func _make_target(pos: Vector3) -> void:
 	body.position = pos + Vector3(0, 0.25, 0)
 	body.add_child(mi)
 	body.add_child(cs)
-	body.grabbed.connect(_on_target_grabbed)
-	target_body = body
-	add_child(body)
+	return body
 
 func _make_elevator_tile(pos: Vector3) -> void:
 	var mat := StandardMaterial3D.new()
@@ -499,6 +687,13 @@ func _build_hud() -> void:
 	_update_alarm()
 
 func _update_objective() -> void:
+	if prepping:
+		var secs := ceili(maxf(prep_left, 0.0))
+		if is_runner:
+			objective_label.text = "Wait in the elevator: the doors open in %d s.\nYour team is studying the building." % secs
+		else:
+			objective_label.text = "Doors open in %d s. Study your screens and make a plan!\nYou are the %s." % [secs, my_role]
+		return
 	if not is_runner:
 		match my_role:
 			"Eyes":
@@ -507,21 +702,35 @@ func _update_objective() -> void:
 				objective_label.text = "You are the Hacker. You can't see anything: trust your team."
 			_:
 				objective_label.text = "You are the %s.\nYou are watching the Runner's view." % my_role
-	elif has_target:
+	elif has_target or has_decoy:
 		objective_label.text = "Got it! Get back to the green tile."
 	else:
 		objective_label.text = "Find the yellow cube. Press E to grab."
 
+var _end_head := ""   # the title of the end screen (the hint, the session money and the replay are added by _refresh_end_label)
+
 func _show_win(time_taken: float) -> void:
 	won = true
 	objective_label.visible = false
+	_end_head = "HEIST COMPLETE!\nTime: %.1f s   Alarms: %d/%d" % [time_taken, alarm, ALARM_MAX]
+	if multiplayer.is_server():
+		Net.session_settle(true, HEIST_TIME - clock, alarm)   # phase 11: pay the team
+	_refresh_end_label()
+	win_label.visible = true
+
+# the end screen: title, (in a session: the money), what to press, and the replay of the sabotage events
+func _refresh_end_label() -> void:
+	if not won or _end_head == "":
+		return
 	var hint := "Press R to play again"
 	if Net.is_online():
-		hint = "Host: press R to return to the lobby" if multiplayer.is_server() else "Waiting for the host..."
-	win_label.text = "HEIST COMPLETE!\nTime: %.1f s   Alarms: %d/%d\n\n%s" % [time_taken, alarm, ALARM_MAX, hint]
+		if SessionScript.is_active(Net.session):
+			hint = "Host: press R for the shop" if multiplayer.is_server() else "Waiting for the host..."
+		else:
+			hint = "Host: press R to return to the lobby" if multiplayer.is_server() else "Waiting for the host..."
+	win_label.text = "%s%s\n\n%s" % [_end_head, SessionScript.result_text(Net.session), hint]
 	if sabotage != null:
 		win_label.text += sabotage.replay_text()
-	win_label.visible = true
 
 # ---------- local events (Runner) ----------
 func _on_door_changed(id: int, open: bool, side: float) -> void:
@@ -533,14 +742,45 @@ func _on_target_grabbed() -> void:
 	Net.send_event("grabbed", 0.0)
 
 func _on_escape_entered(body: Node3D) -> void:
-	if is_runner and has_target and not won and body is CharacterBody3D:
+	if not is_runner or won or prepping or not body is CharacterBody3D:
+		return
+	if has_target:
 		_show_win(elapsed)
 		Net.send_event("won", elapsed)
+	elif has_decoy:
+		_show_lose("It was a fake! You escaped without the real treasure.")
+		Net.send_event("fake", 0.0)
 
 # ---------- remote events (everyone else) ----------
 func _on_remote_door(id: int, open: bool, side: float) -> void:
 	if doors.has(id):
 		doors[id].set_state(open, side)
+
+# the other Handlers (everybody but you and the Runner)
+func _other_handlers() -> Array:
+	var out: Array = []
+	for id in Net.roles:
+		if Net.roles[id] != "Runner" and id != multiplayer.get_unique_id():
+			out.append(id)
+	out.sort()
+	return out
+
+# the video call: the other Handlers sitting at their desks, under the Runner feed (on the right monitor)
+func _add_video_call() -> void:
+	var others := _other_handlers()
+	if others.is_empty() or room == null:
+		return
+	var call = VideoCallScript.new()
+	room.right_vp.add_child(call)
+	call.setup(others, room)
+
+# a picture of somebody's phone screen arrived: if it is the Runner's, his copy shows it
+func _on_phone_frame(id: int, bytes: PackedByteArray) -> void:
+	if ghost == null or Net.roles.get(id, "") != "Runner":
+		return
+	var img := Image.new()
+	if img.load_jpg_from_buffer(bytes) == OK:
+		ghost.set_phone_screen(img)
 
 func _on_runner_state(pos: Vector3, yaw: float, pitch: float, light: bool) -> void:
 	runner_pos = pos
@@ -565,6 +805,21 @@ func _on_event(kind: String, value: float) -> void:
 			_update_objective()
 		"won":
 			_show_win(value)
+		"doors_open":
+			_end_prep()
+		"decoy":
+			var di := int(value)
+			if di >= 0 and di < decoys.size() and is_instance_valid(decoys[di]):
+				decoys[di].queue_free()
+		"rock":
+			if cam_system != null:
+				cam_system.handle_rock_value(value)
+		"rockguard":
+			var rg := int(value)
+			if multiplayer.is_server() and rg >= 0 and rg < guards.size():
+				guards[rg].knock_out()
+		"fake":
+			_show_lose("It was a fake! The Runner escaped without the real treasure.")
 		"timeout":
 			_show_lose("Time ran out!")
 		"loud":
@@ -654,25 +909,29 @@ func _show_lose(reason: String) -> void:
 		return
 	won = true
 	objective_label.visible = false
-	var hint := "Press R to play again"
-	if Net.is_online():
-		hint = "Host: press R to return to the lobby" if multiplayer.is_server() else "Waiting for the host..."
-	win_label.text = "HEIST FAILED\n%s\n\n%s" % [reason, hint]
-	if sabotage != null:
-		win_label.text += sabotage.replay_text()
+	_end_head = "HEIST FAILED\n%s" % reason
+	if multiplayer.is_server():
+		Net.session_settle(false, 0.0, alarm)   # phase 11: a failed heist still pays a little
+	_refresh_end_label()
 	win_label.visible = true
 
 # every guard has his own patrol route. A level lists them in GUARD_ROUTES (an array of routes, one per guard);
 # a level with only GUARD_WAYPOINTS has a single guard.
 func _spawn_guard() -> void:
-	var routes: Array = level.get("GUARD_ROUTES", [])
-	if routes.is_empty():
-		routes = [level["GUARD_WAYPOINTS"]]
+	# phase 10: how many guards and how fast depends on the number of players; their routes change every heist
+	var base_routes: Array = level.get("GUARD_ROUTES", [])
+	if base_routes.is_empty():
+		base_routes = [level["GUARD_WAYPOINTS"]]
+	var sc := ScalingScript.settings(player_count, level)
+	guard_speed_mult = float(sc["speed"]) * SessionScript.guard_speed_factor(Net.session)
+	var routes := ScalingScript.make_routes(base_routes, int(sc["guards"]), _find_cell("P"), heist_rng)
 	for i in routes.size():
 		var g = preload("res://scripts/guard.gd").new()
 		add_child(g)
+		g.speed_mult = guard_speed_mult
 		g.setup(self, MAP, door_cells, routes[i], multiplayer.is_server(), i)
 		guards.append(g)
+	print("Heist: %d player(s) -> %d guard(s), speed x%.2f, Eyes %s" % [player_count, guards.size(), guard_speed_mult, "present" if has_eyes else "missing (the Runner sees nearby lasers himself)"])
 
 func _on_guard_state(id: int, pos: Vector3, yaw: float, state: int) -> void:
 	if id >= 0 and id < guards.size():
@@ -782,6 +1041,10 @@ func _setup_locks() -> void:
 		keypad.closed.connect(_on_keypad_closed)
 		if not has_locksmith:
 			keypad.notes = locksmith.notebook_text()
+			_make_notebook()
+		var cs = preload("res://scripts/cam_system.gd")
+		rocks_left = cs.ROCKS_WITH_EYES if has_eyes else cs.ROCKS_START
+		_make_rock_hud()
 		var hint_layer := CanvasLayer.new()
 		add_child(hint_layer)
 		lock_hint.text = "Locked. Use the keypad next to the door."
@@ -796,6 +1059,138 @@ func _setup_locks() -> void:
 		var view := preload("res://scripts/locksmith_view.gd").new()
 		room.left_vp.add_child(view)
 		view.setup(locksmith)
+
+# The Runner's notebook (when nobody plays the Locksmith): the door codes with half of every number smudged. It opens with N at any time,
+# and also shows at the keypad as before.
+func _make_notebook() -> void:
+	var layer := CanvasLayer.new()
+	layer.layer = 15
+	add_child(layer)
+	var panel := PanelContainer.new()
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(1.0, 0.96, 0.8, 0.94)
+	style.border_color = Color(0.55, 0.35, 0.15)
+	style.set_border_width_all(3)
+	style.set_corner_radius_all(0)
+	style.set_content_margin_all(14)
+	panel.add_theme_stylebox_override("panel", style)
+	panel.position = Vector2(24, 110)
+	panel.custom_minimum_size = Vector2(420, 0)
+	var lbl := Label.new()
+	lbl.text = locksmith.notebook_text()
+	lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lbl.add_theme_font_size_override("font_size", 18)
+	lbl.add_theme_color_override("font_color", Color(0.2, 0.12, 0.05))
+	panel.add_child(lbl)
+	panel.visible = false
+	layer.add_child(panel)
+	notebook_panel = panel
+	var hint := Label.new()
+	hint.text = "N: notebook"
+	hint.add_theme_font_size_override("font_size", 16)
+	hint.modulate = Color(1, 1, 1, 0.6)
+	hint.position = Vector2(24, 80)
+	layer.add_child(hint)
+
+# ---------- rocks ----------
+func _make_rock_hud() -> void:
+	var layer := CanvasLayer.new()
+	layer.layer = 15
+	add_child(layer)
+	rock_label = Label.new()
+	rock_label.add_theme_font_size_override("font_size", 16)
+	rock_label.modulate = Color(1, 1, 1, 0.7)
+	rock_label.position = Vector2(24, 54)
+	layer.add_child(rock_label)
+	_update_rock_label()
+
+func _update_rock_label(msg := "") -> void:
+	if rock_label == null:
+		return
+	rock_label.text = msg if msg != "" else ("G: throw a rock at a guard (%d left)" if has_eyes else "G: throw a rock at a camera or a guard (%d left)") % rocks_left
+	rock_label.modulate = Color(1.0, 0.8, 0.3, 1.0) if msg != "" else Color(1, 1, 1, 0.7)
+	_rock_msg_t = 2.5 if msg != "" else 0.0
+
+# The rock flies at the camera nearest to the middle of the screen (a wide cone, so it is easy to hit), if nothing is in the way.
+func _throw_rock() -> void:
+	rocks_left -= 1
+	var cam: Camera3D = player_node.camera
+	var origin := cam.global_position
+	var fwd := -cam.global_transform.basis.z
+	var space := get_world_3d().direct_space_state
+	var best := -1
+	var best_guard := -1
+	var best_dot: float = cam_system.ROCK_CONE_COS
+	for gi in guards.size():   # guards are targets too: the one nearest to the middle of the screen
+		var g = guards[gi]
+		if g.state == g.State.KNOCKED:
+			continue
+		var gp: Vector3 = g.global_position + Vector3(0, 1.4, 0)
+		var gto := gp - origin
+		var gd := gto.length()
+		if gd > cam_system.ROCK_RANGE or gd < 0.5:
+			continue
+		var gdot := fwd.dot(gto / gd)
+		if gdot < best_dot:
+			continue
+		var gq := PhysicsRayQueryParameters3D.create(origin, gp - gto / gd * 0.3, 1, [player_node.get_rid()])
+		if not space.intersect_ray(gq).is_empty():
+			continue
+		best_guard = gi
+		best = -1
+		best_dot = gdot
+	for i in (0 if has_eyes else cam_system.mounts.size()):   # with Eyes, rocks only hit guards
+		var mp: Vector3 = cam_system.mounts[i].global_position
+		var to := mp - origin
+		var d := to.length()
+		if d > cam_system.ROCK_RANGE or d < 0.5:
+			continue
+		var dot := fwd.dot(to / d)
+		if dot < best_dot:
+			continue
+		var q := PhysicsRayQueryParameters3D.create(origin, mp - to / d * 0.3, 1, [player_node.get_rid()])
+		if not space.intersect_ray(q).is_empty():
+			continue   # a wall is in the way
+		best = i
+		best_guard = -1
+		best_dot = dot
+	var target: Vector3
+	if best_guard >= 0:
+		target = guards[best_guard].global_position + Vector3(0, 1.4, 0)
+	elif best >= 0:
+		target = cam_system.mounts[best].global_position
+	else:
+		var q2 := PhysicsRayQueryParameters3D.create(origin, origin + fwd * 14.0, 1, [player_node.get_rid()])
+		var hit := space.intersect_ray(q2)
+		target = hit["position"] if not hit.is_empty() else origin + fwd * 14.0
+	var rock := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.07
+	sm.height = 0.14
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.45, 0.43, 0.4)
+	sm.material = mat
+	rock.mesh = sm
+	add_child(rock)
+	rock.global_position = origin + fwd * 0.5 + Vector3(0, -0.25, 0)
+	var flight := maxf(origin.distance_to(target) / cam_system.ROCK_SPEED, 0.15)
+	var tw := create_tween()
+	tw.tween_property(rock, "global_position", target, flight)
+	tw.tween_callback(func():
+		rock.queue_free()
+		if best_guard >= 0:
+			if multiplayer.is_server():
+				guards[best_guard].knock_out()
+			else:
+				Net.send_event("rockguard", float(best_guard))
+			_update_rock_label("Hit guard %d! He is out cold for %d s." % [best_guard + 1, int(guards[best_guard].KNOCK_TIME)])
+		elif best >= 0:
+			cam_system.request_rock(best)
+			_update_rock_label("Hit camera %d! It has no signal for %d s." % [best + 1, int(cam_system.ROCK_DOWN_TIME)])
+		else:
+			_update_rock_label("Missed. %d rock(s) left." % rocks_left))
+	if best < 0 and best_guard < 0:
+		_update_rock_label()
 
 # E on a locked door from the hall side: the code goes in at the keypad on the wall, not at the door
 func _on_locked_attempt(_id: int) -> void:
@@ -977,7 +1372,7 @@ func _load_level() -> void:
 	MAP = level["MAP"]
 	DOOR_INFO = level["DOORS"]
 	CAM_FACING = level["CAM_FACING"]
-	HEIST_TIME = level["TIME_LIMIT"]
+	HEIST_TIME = float(level["TIME_LIMIT"]) * SessionScript.time_factor(Net.session)   # (later heists of a session are shorter)
 
 # ---------- the Hacker's abilities (the host does the work) ----------
 # ability 1 = Lights Out (5 s), 3 = Ring Phone (target = the number's place in the phone list).
@@ -1107,6 +1502,8 @@ func radio_text(kind: int, who: int, param: int) -> String:
 		4: return "Guard %d: heard something near %s, going to check." % [who, where]
 		5: return "Guard %d: lost him! Searching near %s." % [who, where]
 		6: return "Guard %d: someone is hiding near %s, checking the boxes." % [who, where]
+		7: return "Control: guard %d is not answering the radio!" % who
+		8: return "Guard %d: ...what happened? Back to my round." % who
 	return "Guard %d: ..." % who
 
 func _room_label(door_id: int) -> String:

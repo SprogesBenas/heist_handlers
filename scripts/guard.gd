@@ -1,6 +1,6 @@
 extends Node3D
 
-enum State { PATROL, INVESTIGATE, CHASE, ARREST }
+enum State { PATROL, INVESTIGATE, CHASE, ARREST, KNOCKED }   # KNOCKED: a thrown rock hit him
 
 const CELL := 2.0
 const PlayerScript := preload("res://scripts/player.gd")
@@ -25,6 +25,7 @@ const CATCH_DIST := 1.3
 const LOOK_TIME := 2.5
 const PULL_DIST := 1.7          # how close he gets to a hiding box before he pulls the Runner out
 const PULL_TIME := 0.8          # seconds he spends pulling the Runner out of the box
+const KNOCK_TIME := 8.0         # seconds he lies on the floor after a rock hit him
 const EYE_HEIGHT := 2.0         # where his eyes are (the model is 1.5x the Runner: his head is about 2 m up)
 
 var authority := true
@@ -36,6 +37,7 @@ var waypoints: Array = []
 var state := State.PATROL
 var path: Array = []
 var wp_index := 0
+var knock_timer := 0.0          # while > 0 he is knocked out
 var suspicion := 0.0            # hidden meter, 0..1; full = he starts a chase
 var lost_time := 0.0
 var look_timer := 0.0
@@ -55,6 +57,7 @@ var room_of := {}               # cell -> room number, for every cell inside a r
 var peek_room := -1             # the room he is on his way to peek into (-1 = none)
 var peek_base_yaw := 0.0
 var sprint_timer := 0.0
+var speed_mult := 1.0           # all of his speeds are multiplied by this (more players = faster guards, see heist_scaling.gd)
 var _send_timer := 0.0
 
 func setup(b: Node, m: Array, doors: Dictionary, wps: Array, is_auth: bool, id := 0) -> void:
@@ -106,7 +109,7 @@ func set_net_state(pos: Vector3, yaw: float, state_id := 0) -> void:
 # ---------- called from the building ----------
 # returns true if he heard it (the building adds the alarm point once, however many guards heard)
 func hear(pos: Vector3) -> bool:
-	if not authority or state == State.ARREST:
+	if not authority or state == State.ARREST or state == State.KNOCKED:
 		return false
 	if state == State.CHASE and not building.runner_hidden:
 		return false
@@ -121,25 +124,39 @@ func hear(pos: Vector3) -> bool:
 
 # is he busy with the Runner already (chasing or arresting)?
 func is_busy() -> bool:
-	return state == State.CHASE or state == State.ARREST
+	return state == State.CHASE or state == State.ARREST or state == State.KNOCKED   # (a guard on the floor can't go anywhere)
+
+# a rock hit him: he collapses and can't see, hear or move for a while (host only)
+func knock_out(seconds := KNOCK_TIME) -> void:
+	if not authority or state == State.KNOCKED:
+		return
+	state = State.KNOCKED
+	knock_timer = seconds
+	path = []
+	suspicion = 0.0
+	building.radio(7, guard_id + 1, 0)   # over the guard radio: "guard N is down"
 
 func investigate(pos: Vector3) -> void:
+	if state == State.KNOCKED:
+		return
 	pause_timer = 0.0
 	state = State.INVESTIGATE
 	path = _bfs(_cell_of(global_position), _cell_of(pos))
 	look_timer = 3.0
 
 func rush(pos: Vector3) -> void:
-	if authority and state != State.CHASE and state != State.ARREST:
+	if authority and state != State.CHASE and state != State.ARREST and state != State.KNOCKED:
 		investigate(pos)
 
 # can he see the Runner right now, even if the Runner is in a box? (used the moment the Runner hides)
 func sees_runner_now() -> bool:
+	if state == State.KNOCKED:
+		return false
 	return _visibility(building.runner_pos, building.runner_light, true) > 0.0
 
 # he knows the Runner is in this box: go there, pull him out, and catch him
 func arrest(box_pos: Vector3) -> void:
-	if not authority or state == State.ARREST:
+	if not authority or state == State.ARREST or state == State.KNOCKED:
 		return
 	building.radio(6, guard_id + 1, building.nearest_door_id(box_pos))   # "somebody is hiding"
 	state = State.ARREST
@@ -164,7 +181,18 @@ func _process(delta: float) -> void:
 		rig.set_mode(int(state) if authority else net_state)   # (the animations follow what he is doing)
 
 func _physics_process(delta: float) -> void:
-	if not authority or building == null or building.won:
+	if not authority or building == null or building.won or building.prepping:
+		return   # (and nothing moves before the elevator doors open)
+
+	if state == State.KNOCKED:   # lying on the floor: no seeing, no hearing, no moving
+		knock_timer -= delta
+		if knock_timer <= 0.0:
+			state = State.PATROL
+			suspicion = 0.0
+			lost_time = 0.0
+			pause_timer = 1.0
+			building.radio(8, guard_id + 1, 0)   # "what happened?"
+			_set_patrol_path()
 		return
 
 	# did he just step out of a doorway?
@@ -275,7 +303,7 @@ func _speed() -> float:
 			f = CHASE_FACTOR
 	if building.alarm_maxed():
 		f *= ALARM_MAXED_MULT
-	return PlayerScript.SPEED * f
+	return PlayerScript.SPEED * f * speed_mult
 
 # he hears the Runner sprinting close by: the first time per sprint it adds an alarm point, and he goes to the noise
 func _listen_for_sprint(delta: float, rp: Vector3) -> void:

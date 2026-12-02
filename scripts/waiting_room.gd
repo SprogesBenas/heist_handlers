@@ -5,9 +5,12 @@ extends Node3D
 #  - voice chat already works here, because voice.gd lives under the Net autoload and is always running
 #  - two big buttons on pedestals, and ONLY THE HOST can press them (walk up, press E):
 #      blue = assign random roles, red = start the game (it assigns roles by itself if nobody did yet)
-#  - the host also has a small level picker (top-left); everybody has a Leave button
-#  - everybody can pick a shirt colour (top-left: press Esc to free the mouse first). The others see it on your character,
-#    and the Handlers see it on the Runner in a heist. net.gd keeps the colours (Net.shirt_colors)
+#  - the host also has a small level picker (top-left); everybody has a Leave button (press Esc to free the mouse first)
+#  - ROLES: there is no big legend any more. Everybody has a name tag over the head with his role under the name (coloured, ROLE_COLORS),
+#    and a small pill at the top shows YOUR OWN role.
+#  - STYLE CORNER (back-right corner): a full-length mirror (scripts/lobby_mirror.gd, a real reflection of the room and of you) and a
+#    wardrobe. Walk up to the wardrobe and press E to customise your character (torso colour and face: eyes, nose, mouth). The others see it on
+#    your character, and the Handlers see it on the Runner in a heist. net.gd keeps the colours (Net.shirt_colors)
 # The room is built in code, so there is nothing to place in the editor. To decorate it later, add nodes to this scene.
 
 const MAIN_MENU := "res://scenes/main_menu.tscn"
@@ -25,6 +28,17 @@ const ROLES_POS := Vector3(1.5, 0.0, -ROOM_D / 2.0 + 1.8)    # the blue roles pe
 const PRESS_RANGE := 1.9             # how close you must be to the pedestal to press the button
 const AVATAR_LAYER := 2              # physics layer of the other players' bodies (player.gd collides with it: AVATAR_MASK)
 const START_DELAY := 0.6             # seconds between the button going down and the game starting
+const TAG_LAYER := 32                # visibility layer 6: name tags and signs. Your camera sees it, the mirror does not (so no mirrored writing)
+const MIRROR_POS := Vector3(4.3, 1.35, -ROOM_D / 2.0 + 0.04)   # the middle of the mirror glass (on the back wall, in the back-right corner)
+const MIRROR_W := 1.6
+const MIRROR_H := 2.2
+const WARDROBE_POS := Vector3(6.15, 0.0, -ROOM_D / 2.0 + 0.45)   # the wardrobe against the back wall, right of the mirror (the middle of its base)
+const WARDROBE_STAND := Vector3(5.2, 0.0, -4.2)                  # the spot in front of the corner (E works within WARDROBE_RANGE of it)
+const WARDROBE_RANGE := 2.0          # how close to that spot you must be to press E
+const ROLE_COLORS := {
+	"Runner": Color(1.0, 0.55, 0.15), "Navigator": Color(0.35, 0.6, 1.0), "Eyes": Color(0.3, 0.9, 0.45),
+	"Locksmith": Color(1.0, 0.85, 0.2), "Hacker": Color(0.8, 0.45, 1.0),
+}
 const SHIRT_PRESETS := [
 	Color(0.9, 0.1, 0.1), Color(1.0, 0.5, 0.05), Color(1.0, 0.85, 0.1), Color(0.2, 0.75, 0.25), Color(0.1, 0.75, 0.75),
 	Color(0.235, 0.015, 0.906), Color(0.55, 0.2, 0.85), Color(1.0, 0.45, 0.7), Color(0.95, 0.95, 0.95), Color(0.5, 0.5, 0.52), Color(0.08, 0.08, 0.1),
@@ -44,9 +58,17 @@ var _shirt_sent_at := 0.0
 var caps := {}          # "start" / "roles" -> {"node": MeshInstance3D, "y": float}
 var has_roster := false   # (clients) the host has told us who is in the room
 var prompt: Label
-var player_list: Label
+var role_pill: Label          # "You: RUNNER" at the top (hidden until roles are assigned)
 var level_pick: OptionButton
 var level_label: Label
+var mirror: LobbyMirror
+var wardrobe_swatch: StandardMaterial3D   # the patch on the wardrobe door that shows your current torso colour
+var wardrobe_panel: PanelContainer
+var wardrobe_open := false
+var face_style_label := {}   # "eyes" / "nose" / "mouth" -> [Label, names]
+var face_sliders := {}       # setting name -> HSlider
+var _syncing_face := false
+var _mirror_phone_t := 0.0
 
 func _ready() -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
@@ -55,9 +77,11 @@ func _ready() -> void:
 	_build_button()
 	_build_boxes()
 	_build_local_player()
+	_build_style_corner()
 	_build_hud()
 	Net.players_changed.connect(_on_players_changed)
 	Net.event_received.connect(_on_phone_event)
+	Net.phone_frame.connect(_on_phone_frame)
 	Net.level_changed.connect(_refresh_hud)
 	Net.roles_changed.connect(_refresh_hud)
 	Net.shirts_changed.connect(_refresh_shirts)
@@ -173,6 +197,7 @@ func _build_pedestal(id: String, pos: Vector3, color: Color, text: String) -> vo
 	tag.outline_size = 0
 	tag.position = pos + Vector3(0, 1.75, 0.0)
 	tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	tag.layers = TAG_LAYER
 	add_child(tag)
 
 # ---------- hiding box to test with ----------
@@ -188,6 +213,7 @@ func _build_boxes() -> void:
 	tag.outline_size = 0
 	tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	tag.position = box.position + Vector3(0, 1.5, 0)
+	tag.layers = TAG_LAYER
 	add_child(tag)
 
 # ---------- the local player ----------
@@ -200,20 +226,37 @@ func _build_local_player() -> void:
 	me.position = Vector3(randf_range(-4.5, 4.5), 0.05, randf_range(1.5, 4.5))
 	add_child(me)
 	me.flashlight.visible = false   # no flashlight in the waiting room (F still turns it on)
+	me.camera.cull_mask |= TAG_LAYER   # (name tags and signs)
 	me.camera.make_current()
+	# your own body is hidden from your own eyes (layer 3) and the player switches its animation off: here the mirror needs it
+	if me.rig != null:
+		me.rig.set_process(true)
+		me.rig.set_shirt_color(Net.my_shirt)
+		me.rig.set_face_owner(multiplayer.get_unique_id())   # your face: you see it in the mirror, the mouth moves when you talk
 
 func set_runner_sprinting(_s: bool) -> void:
 	pass   # the others see it from how fast he moves
 
 func set_runner_stance(st: int) -> void:
 	my_stance = st
+	if is_instance_valid(me) and me.rig != null:
+		me.rig.set_stance(st)   # (for the mirror: crouch, roll, fall)
 
 func set_runner_hidden(h: bool) -> void:
 	my_hidden = h
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_E:
-		_try_press_button()
+	if event is InputEventKey and event.pressed and not event.echo:
+		if wardrobe_open:
+			if event.physical_keycode == KEY_E or event.physical_keycode == KEY_ESCAPE:
+				_close_wardrobe()
+				get_viewport().set_input_as_handled()
+			return
+		if event.physical_keycode == KEY_E:
+			if _near_wardrobe() and me.hiding_box == null and not starting:
+				_open_wardrobe()
+			else:
+				_try_press_button()
 
 func _physics_process(delta: float) -> void:
 	# once the game is starting (or the room is leaving the tree) nothing more is sent: a position that arrives
@@ -253,6 +296,7 @@ func _process(delta: float) -> void:
 			continue
 		n.global_position = n.global_position.lerp(a["pos"], k)
 		n.rotation.y = lerp_angle(n.rotation.y, a["yaw"], k)
+	_update_my_reflection(delta)
 	_update_prompt()
 
 # ---------- the buttons ----------
@@ -272,6 +316,10 @@ func _update_prompt() -> void:
 	var near := _near_button()
 	if starting:
 		prompt.text = "Starting..."
+	elif wardrobe_open:
+		prompt.text = ""
+	elif near == "" and _near_wardrobe() and me.hiding_box == null:
+		prompt.text = "Press E to open the wardrobe"
 	elif near == "":
 		prompt.text = ""
 	elif not multiplayer.is_server():
@@ -398,6 +446,7 @@ func _sync_avatars() -> void:
 		if not Net.players.has(id):
 			ready_peers.erase(id)
 			_remove_remote(id)
+	_update_tags()
 
 func _spawn_remote(id: int) -> void:
 	var root := Node3D.new()
@@ -407,6 +456,7 @@ func _spawn_remote(id: int) -> void:
 	root.add_child(rig)
 	if rig.build():
 		rig.set_shirt_color(Net.shirt_of(id))
+		rig.set_face_owner(id)   # his face, and his mouth moves with his voice
 		rig.phone_layer = 1   # (his phone is seen by the lobby camera)
 		_to_layer_1(rig)   # the rig puts itself on layer 3, which the player's own camera ignores (so he doesn't see his own body): move the others to layer 1
 	else:   # model missing: a plain capsule instead
@@ -423,10 +473,23 @@ func _spawn_remote(id: int) -> void:
 	var label := Label3D.new()
 	label.font_size = 48
 	label.pixel_size = 0.005
+	label.outline_size = 10
 	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	label.no_depth_test = true
+	label.layers = TAG_LAYER
 	label.position = Vector3(0, NAME_HEIGHT, 0)
 	root.add_child(label)
+	# his role, in colour, above his name (set by _update_tags)
+	var role_label := Label3D.new()
+	role_label.font_size = 40
+	role_label.pixel_size = 0.005
+	role_label.outline_size = 10
+	role_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	role_label.no_depth_test = true
+	role_label.layers = TAG_LAYER
+	role_label.visible = false
+	role_label.position = Vector3(0, NAME_HEIGHT + 0.2, 0)
+	root.add_child(role_label)
 	# a solid body for him, so we bump into him (see _update_proxies)
 	var proxy := AnimatableBody3D.new()
 	proxy.sync_to_physics = false
@@ -440,9 +503,16 @@ func _spawn_remote(id: int) -> void:
 		cs.shape = BoxShape3D.new()
 		proxy.add_child(cs)
 	add_child(proxy)
-	remote[id] = {"node": root, "rig": rig, "label": label, "proxy": proxy, "last": Vector3.ZERO, "vel_s": Vector3.ZERO, "pos": Vector3.ZERO, "yaw": 0.0, "stance": 0, "fresh": true}
+	remote[id] = {"node": root, "rig": rig, "label": label, "role": role_label, "proxy": proxy, "last": Vector3.ZERO, "vel_s": Vector3.ZERO, "pos": Vector3.ZERO, "yaw": 0.0, "stance": 0, "fresh": true}
 
 # somebody raised / put away their phone: show it in their avatar's hands
+# a picture of somebody's phone screen arrived: his avatar's phone shows it
+func _on_phone_frame(id: int, bytes: PackedByteArray) -> void:
+	if remote.has(id) and remote[id]["rig"] != null:
+		var img := Image.new()
+		if img.load_jpg_from_buffer(bytes) == OK:
+			(remote[id]["rig"] as CharacterRig).set_phone_screen(img)
+
 func _on_phone_event(kind: String, value: float) -> void:
 	if kind.begins_with("flash:"):   # the flash of his phone: the lamp on the back and the light
 		var fid := int(kind.substr(6))
@@ -524,13 +594,15 @@ func _update_proxies(delta: float) -> void:
 				cs.global_transform = Transform3D(upright, Vector3(gp.x, center.y, gp.z))
 
 func _refresh_shirts() -> void:
+	_apply_my_shirt(Net.my_shirt)
 	for id in remote:
 		var rig = remote[id]["rig"]
 		if rig != null and is_instance_valid(rig):
 			(rig as CharacterRig).set_shirt_color(Net.shirt_of(id))
 
 func _on_shirt_picked(c: Color) -> void:
-	# the colour picker fires on every drag: send at most ~8 times a second, and the final colour when it closes
+	# the colour picker fires on every drag: you see it at once, but it is sent at most ~8 times a second (and the final colour when it closes)
+	_apply_my_shirt(c)
 	var now := Time.get_ticks_msec() / 1000.0
 	if now - _shirt_sent_at < 0.12:
 		return
@@ -541,40 +613,111 @@ func _on_players_changed() -> void:
 	_sync_avatars()
 	_refresh_hud()
 
-# ---------- HUD ----------
-func _build_hud() -> void:
-	var layer := CanvasLayer.new()
-	add_child(layer)
+# ---------- the style corner: mirror + wardrobe ----------
+func _build_style_corner() -> void:
+	var back_z := -ROOM_D / 2.0
+	# a rug in front of the mirror
+	_box(Vector3(4.9, 0.011, back_z + 2.6), Vector3(4.0, 0.02, 3.6), Color(0.5, 0.2, 0.3), false)
+	_box(Vector3(4.9, 0.013, back_z + 2.6), Vector3(3.4, 0.02, 3.0), Color(0.62, 0.3, 0.4), false)
 
-	var panel := PanelContainer.new()
-	panel.position = Vector2(12, 12)
-	layer.add_child(panel)
+	# the mirror (scripts/lobby_mirror.gd): it shows everything in the room, including you
+	mirror = LobbyMirror.new()
+	mirror.viewer = me.camera
+	mirror.width = MIRROR_W
+	mirror.height = MIRROR_H
+	mirror.cull_mask = 1 | 4   # layer 1: the room and the others. Layer 3: your own body (it is hidden from your own eyes, but not from the mirror)
+	mirror.position = MIRROR_POS
+	add_child(mirror)
+
+	var sign_label := Label3D.new()
+	sign_label.text = "STYLE CORNER"
+	sign_label.font_size = 64
+	sign_label.pixel_size = 0.008
+	sign_label.modulate = Color(0.25, 0.22, 0.2)
+	sign_label.outline_size = 0
+	sign_label.layers = TAG_LAYER
+	sign_label.position = Vector3(5.2, 3.0, back_z + 0.05)
+	add_child(sign_label)
+
+	# the wardrobe: a solid cupboard on the back wall; the square on its left door shows your current torso colour
+	var w := WARDROBE_POS
+	_box(w + Vector3(0, 1.0, 0), Vector3(1.3, 2.0, 0.8), Color(0.45, 0.3, 0.18))
+	var fz := w.z + 0.42   # just in front of the cupboard's front face
+	for sx in [-1.0, 1.0]:
+		_box(Vector3(w.x + sx * 0.32, 1.0, fz), Vector3(0.6, 1.8, 0.04), Color(0.62, 0.42, 0.26), false)   # a door
+		_box(Vector3(w.x + sx * 0.08, 1.0, fz + 0.04), Vector3(0.05, 0.3, 0.05), Color(0.9, 0.8, 0.3), false)   # its handle
+	wardrobe_swatch = _mat(Net.my_shirt)
+	var patch := MeshInstance3D.new()
+	var pm := BoxMesh.new()
+	pm.size = Vector3(0.36, 0.36, 0.03)
+	pm.material = wardrobe_swatch
+	patch.mesh = pm
+	patch.position = Vector3(w.x - 0.32, 1.5, fz + 0.03)
+	add_child(patch)
+	var tag := Label3D.new()
+	tag.text = "WARDROBE\n(press E)"
+	tag.font_size = 48
+	tag.pixel_size = 0.006
+	tag.modulate = Color(0.2, 0.18, 0.16)
+	tag.outline_size = 0
+	tag.layers = TAG_LAYER
+	tag.position = Vector3(w.x, 2.4, w.z + 0.42)
+	add_child(tag)
+
+func _near_wardrobe() -> bool:
+	if not is_instance_valid(me):
+		return false
+	var d := me.global_position - WARDROBE_STAND
+	d.y = 0.0
+	return d.length() <= WARDROBE_RANGE
+
+# the panel on the right of the screen: tabs for the torso colour and the face. Watch yourself in the mirror while you change things.
+func _build_wardrobe_panel(layer: CanvasLayer) -> void:
+	wardrobe_panel = PanelContainer.new()
+	wardrobe_panel.visible = false
+	wardrobe_panel.anchor_left = 1.0
+	wardrobe_panel.anchor_right = 1.0
+	wardrobe_panel.anchor_top = 0.5
+	wardrobe_panel.anchor_bottom = 0.5
+	wardrobe_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	wardrobe_panel.grow_vertical = Control.GROW_DIRECTION_BOTH
+	wardrobe_panel.offset_right = -24.0
+	layer.add_child(wardrobe_panel)
 	var margin := MarginContainer.new()
 	for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"]:
-		margin.add_theme_constant_override(side, 10)
-	panel.add_child(margin)
+		margin.add_theme_constant_override(side, 14)
+	wardrobe_panel.add_child(margin)
 	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 8)
+	box.add_theme_constant_override("separation", 10)
 	margin.add_child(box)
 
 	var title := Label.new()
-	title.text = "Waiting room"
-	title.add_theme_font_size_override("font_size", 22)
+	title.text = "Wardrobe"
+	title.add_theme_font_size_override("font_size", 24)
 	box.add_child(title)
-	player_list = Label.new()
-	player_list.add_theme_font_size_override("font_size", 18)
-	box.add_child(player_list)
 
-	var shirt_title := Label.new()
-	shirt_title.text = "Shirt colour (Esc frees the mouse)"
-	shirt_title.add_theme_font_size_override("font_size", 16)
-	box.add_child(shirt_title)
-	var shirt_row := HBoxContainer.new()
-	shirt_row.add_theme_constant_override("separation", 4)
-	box.add_child(shirt_row)
+	var tabs := TabContainer.new()
+	tabs.custom_minimum_size = Vector2(330, 0)
+	tabs.focus_mode = Control.FOCUS_NONE
+	box.add_child(tabs)
+
+	# --- tab 1: torso colour ---
+	var body_tab := VBoxContainer.new()
+	body_tab.name = "Torso"
+	body_tab.add_theme_constant_override("separation", 10)
+	tabs.add_child(body_tab)
+	var sub := Label.new()
+	sub.text = "Torso colour"
+	sub.add_theme_font_size_override("font_size", 16)
+	body_tab.add_child(sub)
+	var grid := GridContainer.new()
+	grid.columns = 6
+	grid.add_theme_constant_override("h_separation", 6)
+	grid.add_theme_constant_override("v_separation", 6)
+	body_tab.add_child(grid)
 	for c in SHIRT_PRESETS:
 		var sw := Button.new()
-		sw.custom_minimum_size = Vector2(26, 26)
+		sw.custom_minimum_size = Vector2(38, 38)
 		sw.focus_mode = Control.FOCUS_NONE
 		var sb := StyleBoxFlat.new()
 		sb.bg_color = c
@@ -582,29 +725,228 @@ func _build_hud() -> void:
 		sb.border_color = Color(0, 0, 0, 0.6)
 		for state in ["normal", "hover", "pressed"]:
 			sw.add_theme_stylebox_override(state, sb)
-		sw.pressed.connect(func():
-			Net.set_my_shirt(c)
-			shirt_picker.color = c)
-		shirt_row.add_child(sw)
+		sw.pressed.connect(func(): _pick_shirt(c))
+		grid.add_child(sw)
+	var custom_row := HBoxContainer.new()
+	custom_row.add_theme_constant_override("separation", 8)
+	body_tab.add_child(custom_row)
+	var custom := Label.new()
+	custom.text = "Any colour:"
+	custom.add_theme_font_size_override("font_size", 16)
+	custom_row.add_child(custom)
 	shirt_picker = ColorPickerButton.new()
-	shirt_picker.custom_minimum_size = Vector2(44, 26)
+	shirt_picker.custom_minimum_size = Vector2(70, 30)
 	shirt_picker.focus_mode = Control.FOCUS_NONE
 	shirt_picker.edit_alpha = false
 	shirt_picker.color = Net.my_shirt
 	shirt_picker.color_changed.connect(_on_shirt_picked)
-	shirt_picker.popup_closed.connect(func(): Net.set_my_shirt(shirt_picker.color))
-	shirt_row.add_child(shirt_picker)
+	shirt_picker.popup_closed.connect(func(): _pick_shirt(shirt_picker.color))
+	custom_row.add_child(shirt_picker)
+
+	# --- tabs 2-4: the face. Each has a style chooser (< name >) and sliders (see FaceDecor.RANGES) ---
+	face_style_label.clear()
+	face_sliders.clear()
+	_add_face_tab(tabs, "Eyes", "eyes", FaceDecor.EYE_NAMES, [["eye_gap", "Spacing"], ["eye_y", "Height"], ["eye_size", "Size"]])
+	_add_face_tab(tabs, "Nose", "nose", FaceDecor.NOSE_NAMES, [["nose_y", "Height"], ["nose_size", "Size"]])
+	_add_face_tab(tabs, "Mouth", "mouth", FaceDecor.MOUTH_NAMES, [["mouth_y", "Height"], ["mouth_size", "Size"]])
+
+	var face_row := HBoxContainer.new()
+	face_row.add_theme_constant_override("separation", 8)
+	box.add_child(face_row)
+	var rnd := Button.new()
+	rnd.text = "Random face"
+	rnd.focus_mode = Control.FOCUS_NONE
+	rnd.pressed.connect(func(): _set_face(FaceDecor.random_face()))
+	face_row.add_child(rnd)
+	var reset := Button.new()
+	reset.text = "Reset face"
+	reset.focus_mode = Control.FOCUS_NONE
+	reset.pressed.connect(func(): _set_face(FaceDecor.default_face()))
+	face_row.add_child(reset)
+
+	var done := Button.new()
+	done.text = "Done (E)"
+	done.focus_mode = Control.FOCUS_NONE
+	done.pressed.connect(_close_wardrobe)
+	box.add_child(done)
+	_sync_face_controls()
+
+# one face tab: a "< Style >" chooser on top, then one slider per setting. sliders = [[key, label], ...]
+func _add_face_tab(tabs: TabContainer, tab_name: String, style_key: String, names: Array, sliders: Array) -> void:
+	var tab := VBoxContainer.new()
+	tab.name = tab_name
+	tab.add_theme_constant_override("separation", 10)
+	tabs.add_child(tab)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 6)
+	tab.add_child(row)
+	var prev := Button.new()
+	prev.text = "<"
+	prev.custom_minimum_size = Vector2(40, 36)
+	prev.focus_mode = Control.FOCUS_NONE
+	prev.pressed.connect(func(): _step_face_style(style_key, -1, names.size()))
+	row.add_child(prev)
+	var lbl := Label.new()
+	lbl.add_theme_font_size_override("font_size", 18)
+	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lbl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(lbl)
+	face_style_label[style_key] = [lbl, names]
+	var nxt := Button.new()
+	nxt.text = ">"
+	nxt.custom_minimum_size = Vector2(40, 36)
+	nxt.focus_mode = Control.FOCUS_NONE
+	nxt.pressed.connect(func(): _step_face_style(style_key, 1, names.size()))
+	row.add_child(nxt)
+	for pair in sliders:
+		var key: String = pair[0]
+		var r: Vector2 = FaceDecor.RANGES[key]
+		var line := HBoxContainer.new()
+		line.add_theme_constant_override("separation", 8)
+		tab.add_child(line)
+		var name_label := Label.new()
+		name_label.text = pair[1]
+		name_label.custom_minimum_size = Vector2(80, 0)
+		line.add_child(name_label)
+		var sl := HSlider.new()
+		sl.min_value = r.x
+		sl.max_value = r.y
+		sl.step = (r.y - r.x) / 200.0
+		sl.custom_minimum_size = Vector2(190, 24)
+		sl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		sl.focus_mode = Control.FOCUS_NONE   # (so E and Esc never move a slider)
+		sl.value_changed.connect(func(v: float): _change_face(key, v))
+		line.add_child(sl)
+		face_sliders[key] = sl
+
+# you changed one thing about your face
+func _change_face(key: String, value) -> void:
+	if _syncing_face:
+		return
+	var f: Dictionary = Net.my_face.duplicate()
+	f[key] = value
+	Net.set_my_face(f)
+	_sync_face_controls()
+
+func _step_face_style(key: String, step: int, count: int) -> void:
+	_change_face(key, posmod(int(Net.my_face.get(key, 0)) + step, count))
+
+func _set_face(f: Dictionary) -> void:
+	Net.set_my_face(f)
+	_sync_face_controls()
+
+# the labels and sliders show the face you have now
+func _sync_face_controls() -> void:
+	_syncing_face = true
+	for key in face_style_label:
+		var pair: Array = face_style_label[key]
+		var names: Array = pair[1]
+		var i := clampi(int(Net.my_face.get(key, 0)), 0, names.size() - 1)
+		(pair[0] as Label).text = "%s  (%d/%d)" % [names[i], i + 1, names.size()]
+	for key in face_sliders:
+		(face_sliders[key] as HSlider).set_value_no_signal(float(Net.my_face.get(key, 0.0)))
+	_syncing_face = false
+
+func _pick_shirt(c: Color) -> void:
+	Net.set_my_shirt(c)
+	_apply_my_shirt(c)
+
+# your own character (seen in the mirror), the patch on the wardrobe and the picker follow the colour at once
+func _apply_my_shirt(c: Color) -> void:
+	if is_instance_valid(me) and me.rig != null:
+		me.rig.set_shirt_color(c)
+	if wardrobe_swatch != null:
+		wardrobe_swatch.albedo_color = c
+	if shirt_picker != null and shirt_picker.color != c:
+		shirt_picker.color = c
+
+func _open_wardrobe() -> void:
+	wardrobe_open = true
+	me.input_locked = true            # no walking or looking around while the panel is open
+	me.velocity = Vector3.ZERO
+	if me.phone != null and me.phone.is_open:
+		me.phone.close()
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	wardrobe_panel.visible = true
+	# turn to face the mirror, so you see yourself change
+	var from_yaw: float = me.rotation.y
+	var tw := create_tween().set_parallel(true)
+	tw.tween_method(func(t: float):
+		if is_instance_valid(me):
+			me.rotation.y = lerp_angle(from_yaw, 0.0, t), 0.0, 1.0, 0.25)
+	tw.tween_property(me.head, "rotation:x", 0.0, 0.25)
+
+func _close_wardrobe() -> void:
+	wardrobe_open = false
+	wardrobe_panel.visible = false
+	if is_instance_valid(me):
+		me.input_locked = false
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+func _phone_to_my_layer(n: Node) -> void:
+	if n is GeometryInstance3D and (n as GeometryInstance3D).layers == 1:
+		(n as GeometryInstance3D).layers = 2
+	for c in n.get_children():
+		_phone_to_my_layer(c)
+
+# the local character as the mirror sees it. The player script already walks, turns and tilts the head of its own rig; what it does
+# not do is the phone (held up in the hands) and the lamp of its flash: copied here
+func _update_my_reflection(delta: float) -> void:
+	var rig = me.rig
+	if rig == null:
+		return
+	var ph = me.phone
+	var phone_up: bool = ph != null and ph.is_open
+	if rig.phone_on != phone_up:
+		rig.set_phone(phone_up)
+	if phone_up:
+		# The phone in your own hands (first person) is on layer 1, which the mirror draws too: you saw TWO phones, yours and your
+		# character's. Move yours to layer 2 (your camera still sees it, the mirror does not); the character's own phone shows in the mirror.
+		_phone_to_my_layer(ph)
+	var flash: bool = phone_up and me.flashlight.visible
+	if rig.flash_on != flash:
+		rig.set_flash(flash)
+	if phone_up and mirror != null and mirror.active:
+		_mirror_phone_t += delta
+		if _mirror_phone_t >= 0.2:   # a small picture of the phone's screen, like the others get
+			_mirror_phone_t = 0.0
+			var vp = ph.get("_vp")
+			if vp != null:
+				var img: Image = (vp as SubViewport).get_texture().get_image()
+				if img != null and not img.is_empty():
+					img.resize(114, 210, Image.INTERPOLATE_BILINEAR)
+					rig.set_phone_screen(img)
+
+# ---------- HUD ----------
+# Only a slim bar at the top: your role, the level, Leave. (The big legend with the player list, the shirt colours and the
+# controls is gone: roles are on the name tags, the colours and the face are in the wardrobe.)
+func _build_hud() -> void:
+	var layer := CanvasLayer.new()
+	add_child(layer)
+
+	var bar := HBoxContainer.new()
+	bar.position = Vector2(12, 12)
+	bar.add_theme_constant_override("separation", 10)
+	layer.add_child(bar)
+
+	role_pill = Label.new()
+	role_pill.add_theme_font_size_override("font_size", 20)
+	role_pill.visible = false
+	bar.add_child(role_pill)
 
 	level_label = Label.new()
 	level_label.add_theme_font_size_override("font_size", 18)
-	box.add_child(level_label)
+	level_label.add_theme_color_override("font_outline_color", Color.BLACK)
+	level_label.add_theme_constant_override("outline_size", 6)
+	bar.add_child(level_label)
 	level_pick = OptionButton.new()
 	level_pick.focus_mode = Control.FOCUS_NONE   # so Space / Enter never open it by accident
 	level_pick.add_theme_font_size_override("font_size", 18)
 	for i in Net.LEVEL_FILES.size():
 		level_pick.add_item(Net.level_name(i), i)
 	level_pick.item_selected.connect(func(idx: int): Net.set_level(idx))
-	box.add_child(level_pick)
+	bar.add_child(level_pick)
 	level_pick.visible = multiplayer.is_server()
 	level_label.visible = not multiplayer.is_server()
 
@@ -612,13 +954,16 @@ func _build_hud() -> void:
 	leave.text = "Leave"
 	leave.focus_mode = Control.FOCUS_NONE
 	leave.pressed.connect(_on_leave)
-	box.add_child(leave)
+	bar.add_child(leave)
 
-	var hint := Label.new()
-	hint.text = "E button / hide  |  WASD move  |  Shift sprint  |  C crouch (roll while sprinting)  |  Esc frees the mouse for the menu  |  click to go back"
-	hint.add_theme_font_size_override("font_size", 14)
-	hint.modulate = Color(1, 1, 1, 0.7)
-	box.add_child(hint)
+	var esc := Label.new()
+	esc.text = "Esc: free the mouse"
+	esc.add_theme_font_size_override("font_size", 13)
+	esc.add_theme_color_override("font_outline_color", Color.BLACK)
+	esc.add_theme_constant_override("outline_size", 5)
+	esc.modulate = Color(1, 1, 1, 0.55)
+	esc.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	bar.add_child(esc)
 
 	prompt = Label.new()
 	prompt.add_theme_font_size_override("font_size", 28)
@@ -632,23 +977,41 @@ func _build_hud() -> void:
 	prompt.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(prompt)
 
+	_build_wardrobe_panel(layer)
+
 func _refresh_hud() -> void:
-	if player_list == null:
+	if level_pick == null:
 		return
-	var lines := PackedStringArray()
-	var my_id := multiplayer.get_unique_id()
-	for id in Net.players:
-		var line: String = Net.players[id]
-		if id == my_id:
-			line += " (you)"
-		if id == 1:
-			line += " [host]"
-		if Net.roles.has(id):
-			line += "  -  " + str(Net.roles[id])
-		lines.append(line)
-	player_list.text = "\n".join(lines)
+	var my_role := str(Net.roles.get(multiplayer.get_unique_id(), ""))
+	role_pill.visible = my_role != ""
+	if my_role != "":
+		var c: Color = ROLE_COLORS.get(my_role, Color.WHITE)
+		role_pill.text = "You: " + my_role.to_upper()
+		role_pill.add_theme_color_override("font_color", Color.BLACK if c.get_luminance() > 0.5 else Color.WHITE)
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = c
+		sb.set_corner_radius_all(12)
+		sb.content_margin_left = 14.0
+		sb.content_margin_right = 14.0
+		sb.content_margin_top = 4.0
+		sb.content_margin_bottom = 4.0
+		role_pill.add_theme_stylebox_override("normal", sb)
 	level_pick.select(Net.level_index)
 	level_label.text = "Level: %s (chosen by the host)" % Net.level_name(Net.level_index)
+	_update_tags()
+
+# the role (in colour) above each other player's name
+func _update_tags() -> void:
+	for id in remote:
+		var a: Dictionary = remote[id]
+		var rl: Label3D = a.get("role")
+		if rl == null or not is_instance_valid(rl):
+			continue
+		var r := str(Net.roles.get(id, ""))
+		rl.visible = r != ""
+		if r != "":
+			rl.text = r.to_upper()
+			rl.modulate = ROLE_COLORS.get(r, Color.WHITE)
 
 # ---------- leaving ----------
 func _on_leave() -> void:

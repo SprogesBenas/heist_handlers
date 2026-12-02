@@ -2,7 +2,7 @@ extends Node3D
 
 signal mode_changed(i: int, new_mode: int)
 
-enum Mode { LIVE, FROZEN, SWAPPED, RECHARGE }
+enum Mode { LIVE, FROZEN, SWAPPED, RECHARGE, DOWN }   # DOWN: knocked offline by a thrown rock
 
 const CELL := 2.0
 const RANGE := 40.0          # beyond this distance a camera gains no suspicion at all
@@ -10,6 +10,14 @@ const NEAR_DIST := 4.0       # closer than this a camera charges at its full rat
 const FOV_COS := 0.77        # about 40 degrees to each side
 const SPOT_TIME := 5.0       # seconds to spot the Runner at the full rate
 const SPOT_LOCK := 8.0
+# No Eyes in the team (fewer than 3 players): the Runner has to manage the cameras alone, with weaker tools.
+const SOLO_SPOT_MULT := 1.6   # a camera needs this many times longer to spot him
+const ROCKS_WITH_EYES := 1   # with an Eyes player he gets this many (guards only, Eyes handles the cameras)
+const ROCKS_START := 3        # he has this many rocks; G throws one
+const ROCK_DOWN_TIME := 8.0   # a camera hit by a rock loses its signal for this long
+const ROCK_RANGE := 24.0      # metres
+const ROCK_CONE_COS := 0.97   # how close to the middle of the screen a camera must be to be hit (0.97 = about 14 degrees: generous)
+const ROCK_SPEED := 22.0      # metres per second, only for how long the rock flies
 const FREEZE_TIME := 8.0
 const RECHARGE_TIME := 15.0
 const SWAP_TIME := 50.0      # a swapped camera slowly fills; full = tampering alarm
@@ -172,6 +180,8 @@ func _physics_process(delta: float) -> void:
 			_change_mode(i, Mode.RECHARGE, RECHARGE_TIME)
 		elif mode[i] == Mode.RECHARGE and mode_t[i] <= 0.0:
 			_change_mode(i, Mode.LIVE, 0.0)
+		elif mode[i] == Mode.DOWN and mode_t[i] <= 0.0:
+			_change_mode(i, Mode.LIVE, 0.0)
 
 		if mode[i] == Mode.SWAPPED:
 			suspicion[i] = minf(suspicion[i] + delta / SWAP_TIME, 1.0)
@@ -180,13 +190,15 @@ func _physics_process(delta: float) -> void:
 				_tampering(i)
 		elif mode[i] == Mode.FROZEN and frozen_empty[i]:
 			pass   # frozen on an empty frame: suspicion holds still
+		elif mode[i] == Mode.DOWN:
+			pass   # no signal: it sees nothing
 		else:
 			_live_suspicion(i, vis, delta, alarm_mult, rp)
 		_sync(i)
 
 func _live_suspicion(i: int, vis: float, delta: float, alarm_mult: float, rp: Vector3) -> void:
 	if spot_lock[i] <= 0.0 and vis > 0.0:
-		suspicion[i] = minf(suspicion[i] + delta / SPOT_TIME * vis * alarm_mult, 1.0)
+		suspicion[i] = minf(suspicion[i] + delta / _spot_time() * vis * alarm_mult, 1.0)
 		hold_t[i] = SUSPICION_HOLD
 	elif hold_t[i] > 0.0:
 		hold_t[i] -= delta   # it stopped rising: the bar stays where it is for a moment
@@ -194,6 +206,10 @@ func _live_suspicion(i: int, vis: float, delta: float, alarm_mult: float, rp: Ve
 		suspicion[i] = maxf(suspicion[i] - delta / SUSPICION_DRAIN, 0.0)
 	if suspicion[i] >= 1.0:
 		_spotted(i, rp)
+
+# how long a camera needs to spot the Runner at the full rate (longer when there is no Eyes player)
+func _spot_time() -> float:
+	return SPOT_TIME * (1.0 if building.has_eyes else SOLO_SPOT_MULT)
 
 # 0 = the camera can't see the Runner, otherwise 0..1: the closer he is, the bigger
 func _view_factor(m: Node3D, rp: Vector3, ignore_hidden := false) -> float:
@@ -253,6 +269,28 @@ func _tampering(i: int) -> void:
 	_change_mode(i, Mode.RECHARGE, RECHARGE_TIME)
 	Net.send_event("spotted", float(i + 1))
 
+# ---------- a thrown rock (the Runner's own tool when there is no Eyes) ----------
+func request_rock(i: int) -> void:
+	if authority:
+		_handle_rock(i)
+	else:
+		Net.send_event("rock", float(i + 1))
+
+func handle_rock_value(value: float) -> void:
+	if authority:
+		_handle_rock(int(value) - 1)
+
+func _handle_rock(i: int) -> void:
+	if i < 0 or i >= mounts.size() or building.won:
+		return
+	if mode[i] == Mode.LIVE or mode[i] == Mode.RECHARGE or mode[i] == Mode.DOWN:
+		_change_mode(i, Mode.DOWN, ROCK_DOWN_TIME)
+
+# the red lens goes dark while a camera has no signal
+func _set_lens(i: int, m: int) -> void:
+	if i >= 0 and i < mounts.size() and mounts[i].get_child_count() > 1:
+		(mounts[i].get_child(1) as Node3D).visible = (m != Mode.DOWN)
+
 # ---------- tools ----------
 func request_tool(i: int, code: int) -> void:   # code 1 = freeze, 2 = swap
 	if authority:
@@ -285,6 +323,7 @@ func _change_mode(i: int, m: int, t: float) -> void:
 		hold_t[i] = SUSPICION_HOLD
 	mode[i] = m
 	mode_t[i] = t
+	_set_lens(i, m)
 	if m == Mode.FROZEN:
 		frozen_empty[i] = not sees_now[i]
 	mode_changed.emit(i, m)
@@ -303,6 +342,9 @@ func apply_state(value: float) -> void:
 		t = FREEZE_TIME
 	elif m == Mode.RECHARGE:
 		t = RECHARGE_TIME
+	elif m == Mode.DOWN:
+		t = ROCK_DOWN_TIME
+	_set_lens(idx - 1, m)
 	if mode[idx - 1] == Mode.SWAPPED and m == Mode.LIVE:
 		swap_cd = SWAP_COOLDOWN
 	mode[idx - 1] = m

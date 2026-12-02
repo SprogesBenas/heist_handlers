@@ -22,10 +22,12 @@ const FLICKER := 7    # Runner: the flashlight flickers
 const INVERT := 8     # Runner: migraine, the controls are inverted for a while
 const SNEEZE := 9     # Runner: a sneeze quick-time event (mash SPACE). If it fails a guard hears it
 
+const SessionScript := preload("res://scripts/session.gd")
 const ROLES := ["Navigator", "Eyes", "Locksmith", "Hacker", "Runner"]
 const RUNNER_TYPES := [FLICKER, INVERT, SNEEZE]
 const WEIGHTS := {MIC: 3.0, FREEZE: 3.0, POWER: 2.0, MOM: 2.0, LINDA: 2.0, HEAT: 2.0, FLICKER: 2.0, INVERT: 1.5, SNEEZE: 2.5}   # how often each one comes up
-const FIRST_DELAY := 25.0       # nothing happens in the first seconds, everybody is still getting ready
+const FIRST_DELAY_MIN := 15.0   # nothing happens in the first seconds, everybody is still getting ready: the first event comes after a random time between these
+const FIRST_DELAY_MAX := 40.0
 const INTERVAL_MIN := 30.0
 const INTERVAL_MAX := 60.0
 const MAX_ACTIVE := 2
@@ -43,7 +45,7 @@ var my_role := ""
 var rate := 1.0
 var events: Array = []    # {serial, type, role, start, end, failed}
 var _t := 0.0
-var _next := FIRST_DELAY
+var _next := randf_range(FIRST_DELAY_MIN, FIRST_DELAY_MAX)
 var _serial := 0
 var _last_type := 0
 var _ended := false
@@ -66,6 +68,8 @@ func _process(delta: float) -> void:
 		if not _ended:
 			_finish()
 		return
+	if building.prepping:
+		return   # no events while the team prepares
 	_t += delta
 	if Net.is_online() and multiplayer.is_server():
 		_next -= delta
@@ -98,6 +102,10 @@ func _try_fire() -> void:
 			if type == FREEZE and ROLES[ri] == "Hacker":
 				continue   # the Hacker's second monitor has no Runner feed to freeze
 			var w: float = WEIGHTS[type]
+			if type == MIC:
+				w *= SessionScript.mic_weight_factor(Net.session)    # sturdy cables (shop)
+			elif type == HEAT:
+				w *= SessionScript.heat_weight_factor(Net.session)   # cooling fan (shop)
 			if type == _last_type:
 				w *= 0.3   # don't repeat the same event twice in a row
 			options.append([type, ri, w])

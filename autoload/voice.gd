@@ -33,6 +33,7 @@ var _prev_packet := PackedByteArray()
 var _gate_hang := 0
 var _mic_hooked := false
 var _voices := {}    # peer_id -> {"player": AudioStreamPlayer, "pb": AudioStreamGeneratorPlayback, "cap": int}
+var _heard := {}     # peer_id -> {"t": msec of the last packet, "lvl": how loud (0..1)}: who is talking (the video call shows it)
 
 var _btn: Button
 var _ui: Control
@@ -57,6 +58,19 @@ func _process(_delta: float) -> void:
 		var mic := get_node_or_null("/root/Mic")
 		var db: float = mic.level_db if mic else -80.0
 		_level_bar.value = clampf((db + 60.0) / 60.0, 0.0, 1.0) * 100.0
+
+# how loud somebody is talking right now, 0..1 (0 = silent). For yourself it is your own microphone.
+func talk_level(peer_id: int) -> float:
+	if peer_id == multiplayer.get_unique_id():
+		if muted:
+			return 0.0
+		var mic := get_node_or_null("/root/Mic")
+		var db: float = mic.level_db if mic else -80.0
+		return clampf((db + 45.0) / 30.0, 0.0, 1.0)
+	var h = _heard.get(peer_id)
+	if h == null or Time.get_ticks_msec() - int(h["t"]) > 350:
+		return 0.0
+	return float(h["lvl"])
 
 func set_muted(value: bool) -> void:
 	muted = value
@@ -111,6 +125,10 @@ func _voice_packet(data: PackedByteArray) -> void:
 func _play(peer_id: int, samples: PackedFloat32Array) -> void:
 	if samples.is_empty():
 		return
+	var sum := 0.0
+	for x in samples:
+		sum += x * x
+	_heard[peer_id] = {"t": Time.get_ticks_msec(), "lvl": clampf(sqrt(sum / samples.size()) * 6.0, 0.0, 1.0)}
 	if not _voices.has(peer_id):
 		_make_voice(peer_id)
 	var v: Dictionary = _voices[peer_id]

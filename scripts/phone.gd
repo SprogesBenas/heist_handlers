@@ -33,6 +33,11 @@ const FIT_POINTS := [Vector3(0.0, 0.0, 0.0), Vector3(0.0, 0.2, 0.0), Vector3(0.0
 const FIT_GAP := 0.05                  # metres between the phone and the surface
 const FIT_MIN := 0.12                  # the phone never comes closer to the camera than this fraction of its normal distance
 const BOX_WALL_GAP := 0.04
+# the others see what is on your phone: a small picture of the screen is sent a few times a second while the phone is up
+const SHARE_W := 114
+const SHARE_H := 210
+const SHARE_INTERVAL := 0.2          # seconds between two pictures
+const SHARE_QUALITY := 0.6           # JPEG quality (a picture is about 3 KB)
 # the phone's flash (the flashlight is the phone's flash): a little lamp on the BACK of the phone, near the top, pointing away from you
 const FLASH_POS := Vector3(-0.075, 0.14, -0.016)   # in the phone's own space (-Z = out of the back)
 const FLASH_TILT := 8.0                            # degrees: the held phone is tilted back this much, the beam is turned back to level
@@ -66,6 +71,10 @@ var _fit := 1.0                     # 1 = the phone is where it wants to be, les
 var _follow := false                # true when the phone sits in front of a camera (not the copy that the character holds in his hands)
 var _exclude: Array[RID] = []
 var _exclude_ready := false
+var _is_ghost := false
+var _share_t := 0.0
+var _screen_mat: StandardMaterial3D   # (ghost phones) the material of the glowing screen: it shows the picture that comes in
+var _screen_tex: ImageTexture
 var _flash := false                 # the flash is on (the lamp and the glow on the back are showing)
 var _led: MeshInstance3D            # the bright little lamp on the back
 var _glow: MeshInstance3D           # the soft glow round it
@@ -112,6 +121,7 @@ static var flappy_best := 0
 # 4 = only the camera tiles / the characters' layer). with_hands: false when the character's own hands are used instead.
 func build(ghost := false, layer_bit := 1, with_hands := true) -> void:
 	visible = false
+	_is_ghost = ghost
 	_base_pos = HELD_POS if ghost else HIDDEN_POS
 	position = _base_pos
 	_follow = (not ghost) or with_hands
@@ -158,6 +168,7 @@ func _build_model(ghost := false, with_hands := true) -> void:
 		quad.material = gm
 		glow.mesh = quad
 		glow.position = Vector3(0.0, 0.0, SCREEN_LIFT)
+		_screen_mat = gm
 		add_child(glow)
 		if with_hands:
 			_build_hands()
@@ -530,6 +541,11 @@ func _open_app(i: int) -> void:
 	_update_screens()
 
 func _process(delta: float) -> void:
+	if not _is_ghost and is_open and Net.is_online() and not multiplayer.get_peers().is_empty():
+		_share_t += delta
+		if _share_t >= SHARE_INTERVAL:
+			_share_t = 0.0
+			_share_frame()
 	if _toast_t > 0.0:
 		_toast_t -= delta
 		if _toast_t <= 0.0:
@@ -542,6 +558,27 @@ func _process(delta: float) -> void:
 		_update_input()
 	elif app == "flappy" and call_mode == 0:
 		_flappy_step(delta)
+
+# ---------- the others see your screen ----------
+# a small JPEG of the interface goes to everybody (Net.phone_frame); their copy of your phone shows it on its glowing screen
+func _share_frame() -> void:
+	var img := _vp.get_texture().get_image()
+	if img == null or img.is_empty():
+		return
+	img.resize(SHARE_W, SHARE_H, Image.INTERPOLATE_BILINEAR)
+	img.convert(Image.FORMAT_RGB8)
+	Net.send_phone_frame(img.save_jpg_to_buffer(SHARE_QUALITY))
+
+# (ghost phones) a picture of the owner's screen arrived
+func set_screen_image(img: Image) -> void:
+	if _screen_mat == null or img == null or img.is_empty():
+		return
+	if _screen_tex == null or _screen_tex.get_size() != Vector2(img.get_size()):
+		_screen_tex = ImageTexture.create_from_image(img)
+	else:
+		_screen_tex.update(img)
+	_screen_mat.albedo_texture = _screen_tex
+	_screen_mat.albedo_color = Color.WHITE
 
 # ---------- keeping the phone out of walls ----------
 # The phone is a child of the camera. Every point of it is checked on a line from the camera: if the line hits the floor, a wall or

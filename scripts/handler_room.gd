@@ -20,6 +20,7 @@ const MODEL_DIR := "res://assets/"
 const SCREEN_SIZE := Vector2(2.0, 1.12)    # the screen in the monitor model's own units (16:9)
 const MONITOR_SCALE := 0.30                # makes each screen 0.6 m wide
 const DESK_TOP := 0.748
+const WEBCAM_HEIGHT := 0.55                # how far above the desk the webcam block sits (the top of the second monitor)
 const LEFT_SIZE := Vector2i(1280, 720)
 const RIGHT_SIZE := Vector2i(960, 540)
 const FOCUS_DIST := 0.55                   # how close the camera gets to a monitor
@@ -239,8 +240,35 @@ func setup(role: String) -> void:
 	Mic.loud_started.connect(_on_mic_loud)
 	_set_mode(Mode.SEATED)
 
+# A copy of the room for the video call (video_call.gd): only the walls, bed, wardrobe, door and desk. No player, no screens that
+# update, no input, no sabotage. It lives in a tile's own little 3D world.
+var preview := false
+func setup_preview(role: String) -> void:
+	preview = true
+	my_role = role
+	set_process(false)
+	set_physics_process(false)
+	set_process_input(false)
+	set_process_unhandled_input(false)
+	left_vp.size = Vector2i(64, 36)
+	right_vp.size = Vector2i(64, 36)
+	for pair in [[left_vp, Color(0.30, 0.42, 0.62)], [right_vp, Color(0.12, 0.14, 0.18)]]:
+		var vp: SubViewport = pair[0]
+		var glow := ColorRect.new()
+		glow.color = pair[1]
+		glow.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		vp.add_child(glow)
+		vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+		add_child(vp)
+	_build_room(WALL_COLORS.get(role, Color(0.5, 0.5, 0.5)))
+	_build_door()
+	_build_wardrobe()
+	_build_desk()
+
 # the Hacker's second monitor has nothing to show
 func _exit_tree() -> void:
+	if preview:
+		return
 	_voice_mute(false)
 
 func show_no_signal() -> void:
@@ -457,6 +485,9 @@ func _build_desk() -> void:
 	# the main monitor is flat, straight in front of the chair; the second one is angled towards him
 	quads[Mode.MAIN] = _monitor(asm, Vector3(-0.25, DESK_TOP, -0.05), 0.0, left_vp)
 	quads[Mode.SIDE] = _monitor(asm, Vector3(-0.22, DESK_TOP, -0.70), -30.0, right_vp)
+	# the webcam: a grey block on top of the second monitor (a placeholder until the real model exists). The video call's camera sits here.
+	var cam_block := _box(asm, Vector3(0.06, 0.05, 0.14), Vector3(-0.22, DESK_TOP + WEBCAM_HEIGHT, -0.70), Color(0.5, 0.5, 0.52))
+	cam_block.rotation_degrees.y = -30.0
 	# the lamp's light
 	var spot := SpotLight3D.new()
 	spot.position = Vector3(-0.30, 1.03, 0.44)
@@ -582,6 +613,8 @@ func _build_camera() -> void:
 	camera.make_current()
 
 func _process(delta: float) -> void:
+	if preview:
+		return   # (a copy for the video call: Godot turns processing back on when the node is ready, so check here too)
 	var tpos: Vector3
 	var tq: Quaternion
 	var tfov := _free_fov()
@@ -615,6 +648,8 @@ func _free_fov() -> float:
 	return rad_to_deg(2.0 * atan(tan(deg_to_rad(PlayerScript.FOV) / 2.0) * aspect))
 
 func _physics_process(delta: float) -> void:
+	if preview:
+		return
 	if mode != Mode.WALK or cursor_free:
 		walker.velocity = Vector3.ZERO
 		crouching = false
@@ -773,6 +808,8 @@ func _leave_monitor() -> void:
 
 # ---------- input ----------
 func _input(event: InputEvent) -> void:
+	if preview:
+		return
 	if event is InputEventKey and event.pressed and not event.echo and (mode == Mode.SEATED or mode == Mode.WALK) and not cursor_free:
 		if phone.is_open and phone.handle_key(event):   # arrow keys, typing in the chat, the games, Esc
 			get_viewport().set_input_as_handled()

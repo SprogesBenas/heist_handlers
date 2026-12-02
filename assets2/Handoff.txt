@@ -1,0 +1,545 @@
+==============================================================================
+HEIST HANDLERS: LIVING HANDOFF FILE
+==============================================================================
+Last updated: 2026-12-02 (FPS FIX for the faces; faces now wrapped onto the round head; mirror shows ONE phone; FACES: customisable face on every character, mouth moves with the voice, red when loud; before: 2026-11-30 waiting room: legend removed, role name tags, style corner with mirror + wardrobe; before: LIVE video call; rocks with Eyes too, faster roll; before: elevator prep room, decoys, shared phone screen, video call, notebook on N, rocks, guards can be knocked out)
+Project state: PHASES 0-10 DONE (phase 10 playtested by the user: works). PHASE 11 FIRST VERSION
+WRITTEN, NOT YET PLAYTESTED. NEXT: the user playtests several heists in a row with 2+ machines; then tune.
+
+------------------------------------------------------------------------------
+A. PURPOSE OF THIS FILE (read this first)
+------------------------------------------------------------------------------
+This file is the single source of truth for the state of the project. The
+developer (a solo dev) copies the WHOLE file and pastes it into a new AI chat
+together with (1) the project code (zip) and (2) the game idea / design brief.
+The new AI must be able to resume development seamlessly from this file alone.
+
+RULE FOR EVERY AI THAT WORKS ON THIS PROJECT:
+  * THIS FILE MUST BE UPDATED AFTER EVERY CHANGE to the game (code, scenes,
+	plan, decisions, tuning numbers, new problems found).
+  * Update: the date at the top, section 3 (status), section 6 (what changed,
+	newest first), section 7 (open items) and anything else that is now wrong.
+  * Give the updated file to the user together with the changed code files.
+  * Never let this file go stale; a stale handoff is worse than none.
+  * Keep it plain text, so it can be pasted into any chat.
+
+STANDING PREFERENCES OF THE USER (follow them):
+  * When you edit code, give ONLY the changed files, one by one (never the
+	whole zip/project).
+  * If you do not know something, ASK before assuming.
+  * The user tunes numbers himself later; make numbers easy to find (constants
+	at the top of a file) and say where they are.
+  * "go on" / "continue" means: continue to the next step of the plan.
+  * Free tools only, flat-color low-poly art with no textures.
+  * Claude cannot judge how things LOOK; the user checks visuals in the editor.
+
+------------------------------------------------------------------------------
+B. THE GAME (short version; the user's own Game Design Brief and v1 Plan are
+   the long version and should be pasted along with this file)
+------------------------------------------------------------------------------
+NOTE: when this file was written, the original "Game Design Brief" and "v1
+Plan" texts were NOT available to the AI that wrote it. Sections 1, 2 and 4
+were reconstructed from the earlier handoff, the code and the user's
+statements. If the user pastes the brief, trust it over this summary.
+
+"Heist Handlers" (working title): an asymmetric co-op heist game for Steam,
+2 to 5 players, played mostly through voice chat.
+  * One player is the RUNNER: first-person, inside a greybox office building.
+	Must grab the target (T) and escape through the elevator (P) before the
+	time runs out, without being caught by guards or cameras.
+  * 1 to 4 other players are HANDLERS, each sitting in their own bedroom (a 3D
+	room far away from the building) at a desk with monitors:
+	  - Navigator: has the building plan (rotated/mirrored per heist, pen
+		tools, NO Runner position, shows numbered camera positions).
+	  - Eyes: watches the camera tiles (6 fps), pans/tilts, freezes, swaps to a
+		pre-recorded empty room, infrared scan that reveals lasers/tripwires.
+	  - Locksmith: a fake desktop (emails, trash notes, photos, company
+		website) from which door codes are deduced; wrong codes are penalised.
+	  - Hacker: Lights Out (5 s), Open Door, Hold Door (3 s), Ring Phone
+		(lures a guard). Each ability is charged by an "absurd captcha".
+  * The Runner's feed (grainy low-res bodycam) shows on the Handlers' right
+	monitor (not for the Hacker, who sees "no signal").
+  * Handlers get funny SABOTAGE EVENTS in their rooms (mic muted, frozen
+	monitor, power out, mom walks in, Aunt Linda calls, PC overheats); the
+	Runner gets flickering flashlight, inverted controls, a sneeze event.
+  * The game is meant to be funny, not frustrating. Every fix takes < 5 s.
+  * Goal: profit on Steam. Engine: Godot 4.6 + GodotSteam (Steam relay),
+	ENet for LAN. Models are made in Blender (Rayman-style people: big round
+	head, capsule body, detached floating hands and feet; flat colors).
+
+------------------------------------------------------------------------------
+1. THE PLAN AND ITS STATUS
+------------------------------------------------------------------------------
+Phase 0  Setup ............................ DONE
+Phase 1  Runner + greybox building ........ DONE and extended (sprint with
+		 stamina, crouch, roll, hiding boxes, flashlight (now the phone's
+         flash), buildings, target + elevator escape, 7 levels)
+Phase 2  Multiplayer skeleton ............. DONE (host/join LAN + Steam, 3D
+         waiting room, role assignment, Runner replication)
+Phase 3  Steam relay + voice .............. DONE (own Godot voice, not Steam
+         Voice: autoload/voice.gd, voice_codec.gd, mic.gd, mic_hud.gd; whisper
+         meter; "loud" event; M key mute test; F10 audio settings).
+         VERIFY: behaviour over real internet.
+Phase 4  Runner feed ...................... DONE (feed_view.gd).
+         VERIFY: where the "bodycam quality" parameter is, the shop will drive it.
+Phase 5  Navigator + core loop ............ DONE (blueprint.gd, alarm points,
+         win/lose, time limit, guards, radio log)
+Phase 6  Eyes + cameras ................... DONE (cam_system.gd, eyes_view.gd,
+		 traps.gd = lasers/tripwires seen only in Eyes' infrared; so the
+		 earlier "IR scan missing" worry is resolved: they exist)
+Phase 7  Locksmith ........................ DONE
+Phase 8  Hacker ........................... DONE. VERIFY captcha type count
+		 (plan said 3).
+Phase 9  Sabotage events .................. DONE (sabotage.gd director +
+		 effects in handler_room.gd / player.gd). Debug keys numpad 1-9 exist
+		 (sabotage.gd DEBUG_KEYS = true): SET TO FALSE before playtesters.
+Phase 10 Randomization and scaling ........ DONE, see 4. The user tried it and said
+		 it works (after the trap fix). Tuning at 2-5 players is still welcome
+		 (scripts/heist_scaling.gd).
+Phase 11 Session loop and shop ............ FIRST VERSION WRITTEN (see 4b). Plan:
+		 several heists in a row, role rotation, earnings, a shop with 3-4
+		 upgrades (bodycam, cables, soundproof tape, cooling), rising difficulty,
+		 end-of-heist event replay. Test: several heists in a row; do upgrades
+		 feel necessary but not trivialising? Still to do after playtest:
+		 tune prices/earnings/difficulty in scripts/session.gd.
+Extra features added after the plan (user's requests, 2026-11-28), see 4c:
+         elevator room + 30 s preparation time, decoy treasures, the phone screen is
+         visible to others, video call between the Handlers.
+Extra (2026-11-30): waiting room redesign, see 4d (no legend, roles on name tags, style corner with a real mirror and a wardrobe).
+Phase 12 Polish and external playtest (1-2 weeks) . NOT STARTED
+Cut lines (from the plan): drop Aunt Linda, overheating and Runner events
+first; keep mic mute, power out and mom.
+
+------------------------------------------------------------------------------
+2. ARCHITECTURE (how the code is organised)
+------------------------------------------------------------------------------
+Autoloads: Net (autoload/net.gd: players, roles, level choice, shirt colours,
+heist_seed, all game-wide RPCs; gameplay messages go through
+Net.send_event(kind: String, value: float) and the event_received signal),
+Voice, Mic, SteamManager. Host is authoritative; clients only talk to the host.
+Scenes: main_menu, waiting_room (walkable 3D lobby), building (the heist),
+player.tscn.
+Key scripts (scripts/):
+  building.gd      heist hub (~1150 lines): reads a level file, builds walls,
+                   doors, cameras, guards, props, hiding boxes; alarm, win/lose,
+                   radio log, hacker requests, door codes. Holds heist_rng.
+  elevator.gd      (NEW) the Runner's start elevator: cabin + sliding doors + countdown.
+  video_call.gd    (NEW) the Handlers' video call tiles under the Runner feed.
+  session.gd       (NEW, phase 11) the session: earnings, prices, upgrade effects,
+                   difficulty per heist, role rotation. ALL phase 11 numbers are here.
+  shop.gd + scenes/shop.tscn (NEW, phase 11) the shop screen.
+  heist_scaling.gd (phase 10) player-count table + random picks. ALL the
+                   phase 10 tuning numbers live here.
+  guard.gd         guard AI (patrol/investigate/chase/arrest), speed_mult.
+  traps.gd         lasers/tripwires (seeded); solo fallback when no Eyes.
+  sabotage.gd      event director (host) + replay log (everyone).
+  player.gd        Runner first-person controller (camera lean, flash, phone).
+  phone.gd         the Runner's phone (apps, chat, flash lamp, wall-fit).
+  character_rig.gd Runner/Handler body (procedural animation); guard_rig.gd.
+  handler_room.gd  each Handler's bedroom (desk, monitors, fuse box, walk mode).
+  lobby_mirror.gd  (NEW) the real mirror of the waiting room (reflected camera in a SubViewport).
+  waiting_room.gd  lobby; locksmith_data.gd / locksmith_view.gd; keypad*.gd;
+                   hacker_view.gd; eyes_view.gd; cam_system.gd; blueprint.gd;
+                   feed_view.gd; hiding_box.gd; props.gd; door.gd; target.gd.
+Levels: levels/level_01..07.gd are RefCounted scripts: MAP text (# wall, .
+floor, D door, l lamp, P start/escape elevator, E fake elevator, T target, 1-8
+cameras), TIME_LIMIT, GUARD_WAYPOINTS (or GUARD_ROUTES), HIDING_SPOTS, PROPS,
+DOORS, LABELS, APPS, etc. Optional per-level overrides: TRAPS, EVENT_RATE,
+GUARD_SCALING, HIDING_KEEP, PROPS_KEEP. tools/check_levels.py validates levels.
+Roles are assigned in Net.assign_roles(): shuffled peers; 1st = Runner, then
+ROLE_ORDER = Navigator, Eyes, Locksmith, Hacker. So with fewer players the LAST
+roles are missing: 2 players = Runner+Navigator, 3 = +Eyes, 4 = +Locksmith,
+5 = +Hacker.
+Assets: assets/*.glb (character_teen, character_guard, character_woman, bed,
+box, monitor, mop, office_door, pc_* parts, table_lamp, trash_bin, wardrobe,
+water_dispenser, water_bucket, phone.glb). Style: flat colors, low poly.
+NOTE: phone.glb was NOT in the zip that was last uploaded (the phone falls back
+to a plain box then), so the flash lamp position was guessed (see 7).
+
+------------------------------------------------------------------------------
+3. CURRENT STATE IN ONE PARAGRAPH
+------------------------------------------------------------------------------
+Phases 0-9 are done. Phase 10 was written and passed a headless smoke test
+(1-5 players on levels 1, 4 and 7: no script errors; guard counts, speeds,
+hiding-box subsets and the Eyes-missing fallback behave as designed). It has
+not been playtested by a human. The Runner now carries a phone that includes
+a flash (the flashlight is the phone's flash). Next work: tune phase 10 after
+playtests, then start phase 11 (session loop and shop).
+
+------------------------------------------------------------------------------
+4. PHASE 10 IN DETAIL (what exists now)
+------------------------------------------------------------------------------
+All numbers are in scripts/heist_scaling.gd (and optional level overrides).
+a) Scaling with player count (players = Net.roles.size(), Runner included):
+	 1 player: 1 guard, speed x0.90 (testing alone)
+	 2 players: 1 guard, x1.00
+	 3 players: 1 guard, x1.10
+	 4 players: 2 guards, x1.10
+	 5 players: 2 guards, x1.20
+   The speed multiplier applies to ALL guard speeds (guard.speed_mult).
+   Chase speed is 1.1 x multiplier x walking speed 4.0, so it stays below the
+   Runner's sprint (6.5) even at x1.2 (about 5.3).
+b) Randomization (all from Net.heist_seed, so every machine gets the same):
+   - Door codes, clue documents: were already seeded per heist (locksmith_data).
+   - Guard routes: each loop starts at a random waypoint and runs a random
+     direction; a guard never starts within 12 cells of the elevator and two
+     guards never start within 8 cells of each other. Extra guards walk the
+	 level's loop from the other half.
+   - Hiding boxes / furniture: the code can use only a fraction of them per heist
+	 (HIDING_KEEP, PROPS_KEEP in heist_scaling.gd) but the user does NOT want that:
+	 both are 1.0 (everything is used, nothing is randomized).
+   - Lasers/tripwires: were already seeded (traps.gd); they keep 2 cells away
+	 from every door and hiding box.
+   - Event timing: events were already random (30-60 s); the FIRST event now
+	 comes after a random 15-40 s (was fixed 25 s).
+   - NOT randomized: the target's and the elevator's position (they are in the
+	 MAP text). Would need a level-format change (e.g. several candidate T cells).
+c) Fallbacks for unfilled roles (the "weaker solo tools"):
+   - Locksmith missing: the Runner's keypad shows a notebook with two digits
+     of each code readable (this already existed).
+   - Eyes missing (fewer than 3 players): lasers/tripwires near the Runner become
+     visible to him (4 m, 8 m with the phone flash on); cameras spot him 1.6x slower; he
+     has 3 rocks (G) that knock a camera offline for 8 s.
+   - Hacker missing: no fallback; every Hacker ability is a bonus and doors
+     still open with codes.
+   - Navigator missing: only possible with 1 player (testing); no fallback.
+   - Sabotage events only target roles that are present.
+   DESIGN QUESTIONS FOR THE USER (decisions were made by the AI, not the user):
+   is the Eyes fallback (Runner sees nearby traps) the right "weaker tool"?
+   Should cameras be weaker/slower when Eyes is missing? Should the Runner get
+   a pocket map when there is no Navigator? Should the target position vary?
+
+------------------------------------------------------------------------------
+4b. PHASE 11 IN DETAIL (decisions made by the AI/user, all tunable in scripts/session.gd)
+------------------------------------------------------------------------------
+State: Net.session (a Dictionary, host keeps it, synced with _sync_session; empty = no
+team state yet). It holds the team money, the items bought and the heist counter, and it
+STAYS from heist to heist until somebody leaves the group (Net._reset_lists clears it).
+Flow (user's decision: NOT a fixed 3-heist session): lobby (host picks the level) -> Start
+-> ONE heist -> end screen (earnings shown) -> host presses R -> shop (everybody sees it,
+ONLY THE HOST buys) -> host presses "Back to the waiting room" (Net.leave_shop(): heist
+counter +1, roles move one step on, everybody goes to the lobby) -> next heist ...
+Offline (no network) R still just reloads the heist.
+  * Levels are never auto-selected: the host picks the level in the lobby each time.
+  * Earnings: win 400 + 0.5 per second left + 150 if no alarm - 60 per alarm point
+	(at least 100); a FAILED heist pays NOTHING (user's decision).
+  * Role rotation: each heist everybody moves one role on (Runner -> Navigator ->
+    Eyes -> Locksmith -> Hacker -> Runner). Shown in the shop.
+  * Difficulty per heist after the first: guards +7% speed, events +20% often,
+    time limit -7% (not below 70%), on top of the player-count scaling. It stops
+    rising after DIFFICULTY_STEPS_MAX = 3 heists (guards x1.21, events x1.6, time x0.79).
+  * THE SHOP IS AN ITEM SHOP (user's decision): a list of products in 4 categories.
+	The team owns ONE item per category (the best bought; stock item at the start).
+	Buying a better item REPLACES the old one ("buy Mic 3000", not "upgrade the mic").
+	A worse item than the owned one cannot be bought. Items (tier 1/2/3):
+	  Bodycam : CamLite 240 (300) / ViewMax 320 (500) / Hawkeye 480 (800)
+				-> Runner feed quality level = tier (feed_view.gd levels 0-3; stock = 0)
+	  Cables  : Braided Cable (250) / Titanium Cable XL (450) / Unplug-Proof 9000 (700)
+				-> mic-cable sabotage 30% less likely per tier (sabotage.gd weights)
+	  Mic     : Mic 1000 (250) / Mic 2000 (450) / Mic 3000 (700)
+				-> the Runner may be 3 dB louder per tier before guards hear him (mic.gd)
+	  Cooling : Desk Fan (250) / Water Cooling Kit (450) / Liquid Nitrogen Rig (700)
+				-> overheating sabotage 35% less likely per tier
+	To add an item: add a line to ITEMS in session.gd (id, cat, tier, name, price, info).
+  * Hiding boxes and furniture: NOT randomized any more (HIDING_KEEP and PROPS_KEEP =
+	1.0 in heist_scaling.gd). A box had disappeared in level 1 because of the 75% rule.
+  * End-of-heist replay: already existed (sabotage.gd replay_text), still shown.
+  DESIGN QUESTIONS FOR THE USER: more item categories (e.g. a lock-pick for the
+  Runner, a better flashlight/phone battery, a second monitor)? Should the host be
+  the only one who buys? Should the roles really rotate by themselves after each
+  heist, or stay as the lobby assigns them?
+  Known limits: if a player leaves, the team money/items and the roles are cleared
+  (the group is new); no shop sound/art yet.
+
+------------------------------------------------------------------------------
+4c. FEATURES ADDED ON 2026-11-28 (all requested by the user)
+------------------------------------------------------------------------------
+a) ELEVATOR ROOM + PREPARATION TIME (building.gd, elevator.gd, guard.gd, sabotage.gd)
+   The Runner starts inside a little elevator cabin (the 'P' cell of the map: one cell, 2 m,
+   with panelling, a handrail, a lamp, a button panel and a pair of sliding doors on the open
+   side). The doors are CLOSED for PREP_TIME = 30 s (const at the top of building.gd; a level
+   can override it with  const PREP_TIME := 45.0 ). During that time NOTHING runs: no heist
+   clock, no guards, no sabotage events. The Handlers study their screens. A countdown is
+   shown on the HUD of everybody and above the doors inside the cabin. The host sends the
+   event "doors_open" when its timer reaches 0; everybody opens the doors then (clients
+   open them on their own after 4 s extra if the message is lost). The cabin is only one
+   cell: making it bigger needs changes to the 7 level maps.
+   Variables: building.prepping, prep_left, elevator.
+b) DECOY TREASURES (building.gd _make_decoys)
+   2-4 fake treasures (identical yellow cubes) lie in rooms (not the start's or the target's
+   room; a "room" = a region of floor cells, separated by doors, at least 2x2 cells; seeded
+   so all machines agree; level override  const DECOY_COUNT := n ). Picking one up looks
+   the same as the real thing and sends the event "decoy:<index>" (others just see it
+   vanish). Escaping (entering the elevator tile) while carrying only fakes FAILS the
+   heist ("It was a fake!"), event "fake". Carrying nothing and entering the elevator does
+   nothing. The plan (Navigator) is the only thing that shows where the real treasure is.
+c) THE OTHERS SEE YOUR PHONE SCREEN (phone.gd, net.gd, player.gd, character_rig.gd,
+   building.gd, waiting_room.gd) While the phone is up, every 0.2 s a 114x210 JPEG
+   (~3 KB, quality 0.6) of the phone interface is sent (Net.send_phone_frame, unreliable
+   RPC, signal Net.phone_frame). Receivers show it on the glowing screen of the ghost
+   phone (the Runner feed, the camera tiles and the lobby avatars). Constants SHARE_* at the
+   top of phone.gd.
+d) VIDEO CALL (video_call.gd, voice.gd, building.gd) On every Handler's right monitor
+   (Hacker included, under NO SIGNAL) the OTHER Handlers appear as small webcam tiles under
+   the feed (the feed shrank to 72% height, centred, still the biggest picture): each tile
+   is a small 3D scene with the character (with a face added just for this: two eyes, a
+   mouth) sitting at a desk in front of a wall in the colour of his room. Talking: the
+   frame turns orange, the head bobs and the mouth opens. HOW LOUD someone talks comes from
+   each player's own Mic.level_db, sent as one number ~8 times a second over an unreliable
+   RPC (Net.send_talk -> signal Net.talk_level). It does NOT use autoload/voice.gd: the
+   user's project has NO 'Voice' autoload registered (using the identifier Voice gave a
+   parse error), only Mic, Net, Steam stuff. voice.gd is unchanged. The Runner is not in the call and there is no self-view. The
+   voices are unchanged (it is only a picture).
+Known limits / ideas (the video call is now live, see 2026-11-30 in the change log): the tiles show no sabotage reactions (mom walking in...); hands are not
+animated; the lobby has no video call.
+
+------------------------------------------------------------------------------
+4d. WAITING ROOM REDESIGN (2026-11-30, requested by the user)
+------------------------------------------------------------------------------
+a) The big top-left legend is GONE (title, player list with roles, shirt colours, level, Leave, long controls line).
+   What is left at the top is one slim bar: [You: ROLE pill] [level picker (host) / level text] [Leave] [Esc hint].
+   The user said "legend"; the AI took it to mean that whole panel (assumption: level picker and Leave were kept, small).
+b) ROLES are shown on the NAME TAG above every other player's head: the role in colour (ROLE_COLORS at the top of
+   waiting_room.gd) above the name. YOUR OWN role is the pill at the top left (hidden until roles are assigned).
+   Tags live on visibility layer 6 (TAG_LAYER = 32): the player's camera sees it, the mirror does not (no mirrored writing).
+   waiting_room.gd sets  me.camera.cull_mask |= TAG_LAYER  (player.gd is unchanged).
+c) STYLE CORNER (back-right corner of the lobby): a rug, a sign, the MIRROR and the WARDROBE (constants MIRROR_*,
+   WARDROBE_* at the top of waiting_room.gd).
+   - Wardrobe: stand near the rug (within WARDROBE_RANGE = 2 m of WARDROBE_STAND), press E: a panel opens on the right of the
+	 screen (colour swatches + any-colour picker + Done). While it is open you can't walk or look (me.input_locked), you are
+	 turned to face the mirror, the mouse is free. E or Esc or Done closes it. For now ONLY THE TORSO COLOUR (same colour
+	 system as before: Net.set_my_shirt, saved in user://shirt.cfg, shown to everybody). To add more options (hat, face...)
+	 add rows to _build_wardrobe_panel() and a new setting in net.gd next to shirt_colors.
+   - Mirror (scripts/lobby_mirror.gd): a REAL reflection. A second camera in a SubViewport (sharing the room's world) sits at
+	 the player's eye reflected through the glass, with an off-axis frustum cut to the glass; the image is flipped left-right.
+	 It shows the room, the other players and YOU (your own body is on visibility layer 3, so mirror.cull_mask = 1 | 4).
+	 It only renders while you look towards it and are within 18 m (SEE_COS, MAX_DIST); picture size PX_HEIGHT = 704.
+	 To put a mirror elsewhere: create a LobbyMirror, set viewer = me.camera, width, height, cull_mask, position, and rotate
+	 it so its local +Z faces into the room.
+   - Your own character: player.gd turns the rig's animation off for the Runner; the waiting room turns it ON again
+	 (me.rig.set_process(true)), sets the shirt colour, and copies stance, phone, flash and the phone screen to it
+	 (_update_my_reflection). In a heist nothing changed.
+d) Tested headless with screenshots (xvfb, gl_compatibility): mirror shows you and other players on the correct side, the
+   wardrobe panel changes the shirt live, role tags appear. NOT yet checked by the user in the editor / with 2 machines.
+
+------------------------------------------------------------------------------
+4e. FACES (2026-12-02, requested by the user)
+------------------------------------------------------------------------------
+a) scripts/face.gd (class FaceDecor, NEW): the face = flat-coloured shapes on the FRONT of the head cube (a child of the Head
+   node, so it follows the head, also in the ragdoll). A face is a plain Dictionary: eyes / nose / mouth (style numbers) +
+   eye_gap, eye_y, eye_size, nose_y, nose_size, mouth_y, mouth_size (ranges in FaceDecor.RANGES, defaults in DEFAULTS:
+   dot eyes, button nose, smile). Styles: Eyes 6 (Dots, Googly, Big ovals, Happy, Angry, X eyes), Nose 7 (Button, Triangle,
+   Clown, Line, Nostrils, Carrot, None), Mouth 5 (Smile, Flat, Oval, Big grin, Grumpy). To add a style: add a name to
+   EYE_NAMES / NOSE_NAMES / MOUTH_NAMES and a case in _build_eye / _build_nose (or a row in MOUTHS): the wardrobe buttons,
+   saving and sending follow by themselves. HEAD_FRONT_Z (0.5287) = the front of the head cube (0.5247) + 4 mm.
+   The head is a slightly ROUNDED cube: very wide eye spacing or a huge mouth can float at the edge (limits are in RANGES).
+b) character_rig.gd: build() adds the face; rig.set_face_owner(peer_id) is ALL a character needs: it shows that player's face
+   (Net.face_of) and follows Net.faces_changed. Called in: waiting_room.gd (own rig + remote avatars), building.gd (the Runner's
+   ghost the Handlers see), video_call.gd (the Handlers' tiles). The head has its own copy of the skin material (for the red).
+   Constants at the top of character_rig.gd: TALK_FLOOR/TALK_FULL (mouth shut below / full above), FLAP_SPEED(_LOUD),
+   RED_FROM 0.6 / RED_FULL 0.95 (voice level 0..1; the game's loud threshold of -30 dB is 0.667), RED_AMOUNT 0.5 (how far
+   towards red), RED_COLOR, RED_IN/RED_OUT, BLINK_*. Mouth: louder = opens wider AND flaps faster. The eyes blink.
+c) net.gd: face_data (peer -> face, host keeps the master copy like the shirts), my_face (saved in user://face.cfg),
+   face_of(id), set_my_face(d) (applies at once, saved + sent at most every 0.12 s), RPCs _face_up / _sync_faces, signal
+   faces_changed. NEW: Net itself now sends everybody's voice level ~12x/s (Net._process -> send_talk) and keeps it:
+   Net.talk_of(id) (0..1 = (Mic.level_db + 50) / 30; the own player reads the Mic directly). If the mic is muted (Voice.muted,
+   e.g. the unplugged-cable sabotage) the level is 0, so the mouth does NOT move: the silent failure stays hard to notice.
+   video_call.gd no longer sends the talk level itself (it uses Net.talk_of).
+d) waiting_room.gd: the wardrobe panel now has tabs Torso / Eyes / Nose / Mouth ("< style >" chooser + sliders) and the buttons
+   Random face, Reset face, Done. The mirror shows your face live and the mouth moves when you talk.
+e) Tested headless with screenshots (all styles render, mouth opens with loudness, red tint, wardrobe saves + syncs locally).
+   NOT tested with 2 machines (sending the faces) and not seen by the user in the editor.
+
+------------------------------------------------------------------------------
+5. HOW TO TEST (method that works)
+------------------------------------------------------------------------------
+Godot 4.6 can be downloaded from the allowed github.com releases into the
+sandbox (Godot_v4.6-stable_linux.x86_64.zip). Run with --headless. The project
+needs a project.godot (the user's zip may not include it): create a minimal
+one with the autoloads Steam (stub), Net, Voice, Mic, SteamManager.
+GodotSteam is not available in the sandbox: use a stub autoload "Steam" with
+signals lobby_created, lobby_joined, constants LOBBY_TYPE_PUBLIC and
+STEAM_API_INIT_RESULT_OK, and empty createLobby/joinLobby/leaveLobby/
+getPersonaName/steamInitEx; in a TEST COPY only, replace SteamMultiplayerPeer by
+ENetMultiplayerPeer in autoload/net.gd. A test scene script can set Net.roles,
+Net.heist_seed and Net.level_index, instantiate res://scenes/building.tscn and
+print results (this was done for phase 10). Missing .glb files only give
+warnings. Visuals: Claude CAN render UI screenshots: xvfb-run -a godot --rendering-method
+gl_compatibility --resolution WxH --path . with a test scene that saves
+get_viewport().get_texture().get_image() to a png (works for 2D/UI; the user still
+checks the final look in the editor).
+
+------------------------------------------------------------------------------
+6. CHANGE LOG (newest first; add a new entry after EVERY change)
+------------------------------------------------------------------------------
+2026-12-02  ROLL ONLY FORWARD: player.gd _try_roll(): a roll starts only while sprinting towards where he is looking
+            (move direction within ROLL_FORWARD_MIN 0.6 of the facing direction, const at the top of player.gd; so W or W+A/D
+            roll, S or A/D alone do not) and the roll goes the way he LOOKS, not the way he moved. Not tested in the editor.
+2026-12-02  FPS FIX (3 fps after the wrap fix): the mouth was rebuilt every frame with very fine triangles. Now the mouth is baked
+            into 12 cached frames, triangles are coarser (the surface is smoothed instead), normals are read straight from the
+            grid. face.gd only. Measured headless: ~12-30 ms to build a face, ~8-12 ms/frame with 8 characters talking (software GL).
+2026-12-02  FIX: (1) face parts no longer float: they are wrapped onto the real head surface (see 4e a). (2) the mirror showed two
+            phones: your own first-person phone (layer 1) is moved to layer 2 while it is up (waiting_room.gd
+			_phone_to_my_layer), so the mirror only draws the character's phone. Files: face.gd, character_rig.gd, waiting_room.gd.
+2026-12-02  FACES: see 4e. Files: face.gd (new), character_rig.gd, net.gd, waiting_room.gd, video_call.gd, building.gd, Handoff.txt.
+			Customisable eyes/nose/mouth (styles, spacing, heights, sizes) in the wardrobe; saved, synced, shown on the
+			Runner (Handlers' feed + cameras), in the video call, in the lobby and the mirror; mouth follows the voice;
+            face reddens when loud; eyes blink. Net now broadcasts voice levels in all scenes.
+2026-11-30  WAITING ROOM: removed the big legend (player list, shirt colours, controls line); roles are now coloured name
+			tags over the heads + a "You: ROLE" pill; new STYLE CORNER with a real mirror (lobby_mirror.gd, new) and a
+			wardrobe (press E) for the torso colour (see 4d). Files: waiting_room.gd, lobby_mirror.gd (new), Handoff.txt.
+			player.gd and net.gd unchanged. Headless test with screenshots passed.
+2026-11-30  The video call webcam now sits on top of the SECOND monitor (looking along that monitor into the room),
+			not in the room's top corner. A grey block (placeholder for the camera model, 6x5x14 cm) is added on
+			top of the second monitor in every Handler's room (handler_room.gd _build_desk; height const
+			WEBCAM_HEIGHT = 0.55 is a GUESS of the monitor's top: change it if the block floats or sinks, and
+			change the 0.55 in WEBCAM_POS in video_call.gd the same way). Files: handler_room.gd, video_call.gd.
+2026-11-30  VIDEO CALL IS LIVE NOW (was one fixed picture with a bobbing head). Each tile shows a copy of
+			the other Handler's REAL room (walls, bed, wardrobe, door, desk; handler_room.gd setup_preview())
+			seen from a webcam, with his character in it. His position is sent ~20x/s (Net.send_handler_pose,
+			signal Net.handler_pose; new RPC _handler_pose, unreliable): sitting and looking around (yaw/pitch),
+			leaning in on monitor 1 or 2 (head turned to it, looking down), standing up, walking, sprinting,
+			crouching (the rig animates its own steps from the movement; the tile glides to the received
+			position so it is smooth). The made-up face (eyes, mouth) is REMOVED. Talking still lights the
+			frame orange and he hops a little. Tuning at the top of video_call.gd: WEBCAM_POS / WEBCAM_TARGET /
+			WEBCAM_FOV (the view), TILE_FPS (24), SEND_INTERVAL, FOLLOW (smoothness), SEAT_POS. Files:
+			video_call.gd (rewritten), handler_room.gd (preview mode: guards in _process/_input/_physics_process
+			and _exit_tree), net.gd, building.gd (passes my room to call.setup). Tested headless with
+			screenshots (rooms render, characters walk). NOT playtested with 2 machines. Not shown yet: sabotage
+			in the tiles (mom, power out), the phone in his hands, the hall/door.
+2026-11-30  (1) Rocks now exist ALSO when Eyes is played, but only 1 (3 times fewer than the 3 without
+			Eyes) and with Eyes they hit GUARDS only (Eyes owns the cameras). New const
+			ROCKS_WITH_EYES := 1 in cam_system.gd (ROCKS_START = 3 stays for no Eyes); building.gd
+			(rock count, HUD always made, camera targeting skipped when has_eyes, label text).
+			(2) The roll is now a dash: ROLL_SPEED 5.0 -> 10.0 m/s (player.gd), so the 5 m roll takes
+			0.5 s instead of 1 s; character_rig.gd ROLL_TIME 1.0 -> 0.5 (must equal
+			ROLL_DISTANCE / ROLL_SPEED). Stamina cost unchanged: it was already the same per metre as
+			sprinting (ROLL_DRAIN_PER_METER), so a 5 m roll costs what 5 m of sprinting costs. NOT
+			TESTED in the editor yet.
+2026-11-28  Keypad: no more 1 s lock after entering a code or a wrong code. The entry empties at once
+			on ENTER (the next code can be typed while the host checks the first one), a wrong code just
+			shows 'WRONG CODE. Try the next one.' (still +1 alarm point per wrong code). keypad.gd only.
+2026-11-28  Rocks can hit GUARDS: G throws at whatever (camera or guard) is nearest to the middle of the
+			screen; a hit guard is KNOCKED OUT for 8 s (guard.gd State.KNOCKED, KNOCK_TIME: he can't
+			see, hear or move; the radio says 'Control: guard N is not answering', and
+			'what happened?' when he wakes). He collapses with the SAME ragdoll simulation as the
+			Runner's wall-hit fall (ported into guard_rig.gd; he is tipped backwards first, pieces fly
+			back together when he wakes). Event 'rockguard' asks the host to knock a guard out.
+			Rocks still exist only when there is no Eyes (3 rocks). Files: guard.gd, guard_rig.gd,
+			building.gd. Tested headless + screenshots.
+2026-11-28  Solo fallbacks made easier (user: codes/cameras impossible without Locksmith/Eyes):
+			(1) notebook: if a digit repeats in a code, the notebook shows where (5715 -> 5__5)
+			(locksmith_data.gd _repeated_places), else two random places as before; (2) no Eyes:
+			cameras need 1.6x longer to spot the Runner (cam_system.gd SOLO_SPOT_MULT) and the
+			Runner has 3 rocks: G throws one at the camera nearest the middle of the screen (cone
+			~14 degrees, range 24 m, line of sight needed) = that camera has NO SIGNAL for 8 s
+			(new camera mode Mode.DOWN, lens goes dark, no spotting; ROCKS_START, ROCK_DOWN_TIME,
+			ROCK_RANGE, ROCK_CONE_COS in cam_system.gd). Rocks only exist when there is no Eyes.
+			Files: building.gd, cam_system.gd, locksmith_data.gd. Tested headless.
+2026-11-28  The Runner's notebook (exists only when nobody plays the Locksmith) can be opened and
+			closed with N at ANY time, not only at a keypad (building.gd _make_notebook; a
+			paper-coloured panel at the top left, hint 'N: notebook'). Still shown at the keypad.
+2026-11-28  Fix: video_call.gd used the Voice autoload which the user's project does not have
+			(parse error 'Identifier Voice not declared'). It now uses Mic levels sent over Net
+			(net.gd: send_talk, talk_level). voice.gd is back to the original. Never reference
+			an autoload that is not certainly registered (Net, Mic, SteamManager are).
+2026-11-28  Elevator room with 30 s preparation time, decoy treasures, phone screen shared
+			with the others, video call between the Handlers (see 4c). Files: elevator.gd,
+			video_call.gd (new); building.gd, guard.gd, sabotage.gd, phone.gd, player.gd,
+			character_rig.gd, waiting_room.gd, net.gd. Headless test passed (all 7
+			levels build with prep + decoys, 2-5 players, fake escape fails, phone picture
+			arrives, video call renders; checked with screenshots).
+2026-11-27  No fixed 3-heist session any more: one heist, then the shop, then back to the
+			waiting room; money/items persist while the group stays together (session.gd,
+			shop.gd, net.gd: leave_shop() replaces next_heist()/end_session(), building.gd
+			hint). The summary screen was removed.
+2026-11-27  Shop screen restyled (shop.gd only): white and orange, flat low-poly look: striped
+			awning, orange shelf tabs per category, white item cards with polygon icons and
+			tier diamonds, orange buttons, (the summary screen was removed later). Colours are
+			constants at the top of shop.gd. Checked with screenshots (headless render under
+			xvfb: --rendering-method gl_compatibility).
+2026-11-27  Phase 11 changes after the user's feedback: levels are no longer auto-selected
+			(same level again), a failed heist pays $0, the shop is now an ITEM shop (see
+			4b), hiding boxes/furniture are no longer randomized (a level-1 box had
+			vanished) (session.gd, shop.gd, mic.gd, heist_scaling.gd).
+2026-11-27  Phase 11 first version: scripts/session.gd (new), scripts/shop.gd and
+			scenes/shop.tscn (new), autoload/net.gd (session state, RPCs, next_heist,
+			goto_shop, end_session), building.gd (earnings settle, end screen with
+			money, R opens the shop, harder heists, bodycam level), sabotage.gd
+			(cable/cooling weights), autoload/mic.gd (tape). Headless test passed
+			(earnings, buying, rotation, shop screen, end screen).
+2026-11-27  Trap placement fix (traps.gd): a trap can no longer cover a cell
+			closer than 2 cells (diagonals included) to a hiding box (all boxes of
+			the level, used or not) or to a door (CLEAR_BOX, CLEAR_DOOR at the top
+			of traps.gd). Reason: a trap sat right where a box's exit was, so every
+			time the Runner left the box the alarm went off. Checked on 7 levels x
+			12 seeds (360 traps): none closer than 2 cells to a box.
+2026-11-27  Phase 10 implemented: heist_scaling.gd (new), building.gd (seeded
+			rng, guard count/speed from player count, random routes, hiding-box
+			and furniture subsets), guard.gd (speed_mult), traps.gd (Eyes-missing
+			reveal), sabotage.gd (random first-event delay). This handoff file
+			created.
+2026-11-27  Flash moved to the other side of the phone (FLASH_POS x = -0.075 in
+			phone.gd); position is a GUESS, the user must confirm where the
+			camera bump of his model is.
+2026-11-27  The flashlight is now the phone's flash: only works with the phone
+			out (P), toggled with F on the phone's home screen; closes with the
+			phone. SpotLight sits on the back of the phone; a lamp + glow show
+			on the back for others; lobby avatars get the flash through a new
+			"flash:<id>" event; Handlers' copy of the Runner shows it in the feed
+			and on the camera tiles (player.gd, phone.gd, character_rig.gd,
+			building.gd, waiting_room.gd).
+2026-11-26  Camera cannot pass through walls: a ball (EYE_RADIUS 0.22) is moved
+			from the straight-ahead eye to the leaned position (player.gd).
+2026-11-26  The phone does not pass through floor, walls, furniture or the walls
+			of a hiding box (phone.gd _fit_to_world; box uses its inside as limit).
+2026-11-26  Camera follows the head when looking up/down (eye goes forward and
+			down when looking down, back and a little down when looking up) and
+			the rig's phone/hands are placed from the real head (player.gd,
+			character_rig.gd). Fixed a bug: the straight-ahead eye was not
+			turned with the head pitch.
+(before) Phase 9 done by the user; earlier phases per section 1.
+
+------------------------------------------------------------------------------
+7. OPEN ITEMS, THINGS TO VERIFY, KNOWN LIMITS
+------------------------------------------------------------------------------
+* The user said: do not randomize the item placement in the HANDLERS' rooms.
+  Nothing in handler_room.gd is randomized by phase 10; the random furniture and
+  hiding-box subsets are in the BUILDING. Waiting for the user to confirm which
+  he meant (to switch the building's off: HIDING_KEEP and PROPS_KEEP = 1.0 in
+  heist_scaling.gd). Never randomize the Handlers' rooms.
+* Phase 10 numbers: more tuning at 2, 3, 4, 5 players is welcome (scripts/heist_scaling.gd).
+* Faces (4e) not yet seen by the user: check the look (RED_AMOUNT, mouth sizes, HEAD_FRONT_Z), that faces arrive on a
+  second machine, and the voice->mouth feel with a real mic (TALK_FLOOR / TALK_FULL).
+* Waiting room redesign (4d) not yet seen by the user: check the look of the corner (positions/sizes are constants at the top of
+  waiting_room.gd), whether the mirror costs too much on weak PCs (lobby_mirror.gd PX_HEIGHT), and that the name tags with roles are enough.
+* Phase 11 is untested by humans: play several heists in a row (heist, shop, lobby) with 2+ machines.
+* sabotage.gd DEBUG_KEYS must be false for playtesters; voice.gd has a TEMP mic
+  test button/M key (SHOW_TEST_BUTTON): remove when mic-mute sabotage is final.
+* Flash lamp position on the phone back is a guess (phone.glb not available).
+* Lobby flash/phone state is not sent to players who join later (phones have the
+  same limit).
+* The phone's flash light has shadows on (no leaking through walls) which is a
+  little heavier with many lights.
+* Verify: captcha types count in hacker_view.gd (plan: 3); where "bodycam
+  quality" is a parameter (needed for the shop); how much each Handler room
+  differs per role (needed for "the fix differs per person"); whether the
+  original lobby start crash is really gone; whether the 2 m hallways feel
+  right with the bigger guard; voice over the real internet.
+* The phone seen by OTHER players (on the character's body) is not wall-checked.
+* Phase 11 needs: session state across heists (Net), role rotation (change
+  Net.assign_roles or add a rotate step), money/earnings, a shop scene or
+  panel, upgrade effects (bodycam quality -> feed_view.gd, cables -> mic
+  sabotage fix, soundproof tape -> loud/whisper, cooling -> HEAT event),
+  rising difficulty (EVENT_RATE, guard speed, time limit), replay screen from
+  sabotage.gd's log.
+
+------------------------------------------------------------------------------
+8. HOW A NEW AI SHOULD RESUME (copy this into the first message if you like)
+------------------------------------------------------------------------------
+"You are taking over development of Heist Handlers. Read this whole handoff
+file, the Game Design Brief and v1 Plan (if pasted) and look at the attached
+code. Follow the standing preferences in section A. Continue with the NEXT
+step in section 1 (currently: help the user test and tune phase 11, then start
+phase 12 polish / external playtest). After every change, update this file and give it back together with only
+the changed code files."
+==============================================================================

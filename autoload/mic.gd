@@ -51,7 +51,7 @@ func _process(delta: float) -> void:
 	var rate := 20.0 if target_db > level_db else 6.0
 	level_db = lerpf(level_db, target_db, clampf(delta * rate, 0.0, 1.0))
 
-	if level_db > threshold_db:
+	if level_db > threshold_db + Net.SessionScript.mic_db(Net.session):   # (a better mic from the shop: phase 11)
 		_loud_time = minf(_loud_time + delta, 1.0)
 	else:
 		_loud_time = maxf(0.0, _loud_time - delta * 2.0)

@@ -9,8 +9,9 @@ const STAMINA_RESUME := 25.0    # after running out you can't sprint again until
 # crouching and rolling
 const CROUCH_SPEED_FACTOR := 0.5   # crouching halves the walking speed, and you can't sprint while crouched
 const CROUCH_HEAD := 1.0           # eye height while crouched
+const ROLL_FORWARD_MIN := 0.6      # a roll only starts when he is running (at most ~53 degrees) towards where he is LOOKING: no rolls backwards or sideways
 const ROLL_DISTANCE := 5.0         # metres a roll carries him
-const ROLL_SPEED := 5.0            # m/s during the roll: slower than sprinting (6.5), so a 5 m roll takes a full second. (character_rig.gd ROLL_TIME must equal ROLL_DISTANCE / ROLL_SPEED)
+const ROLL_SPEED := 10.0           # m/s during the roll: a dash, much faster than sprinting (6.5), so a 5 m roll takes half a second. (character_rig.gd ROLL_TIME must equal ROLL_DISTANCE / ROLL_SPEED)
 const ROLL_DRAIN_PER_METER := SPRINT_DRAIN / SPRINT_SPEED   # stamina per metre is the same as sprinting, so a 5 m roll costs what 5 m of sprinting costs
 const STUMBLE_TIME := 2.0          # seconds on the floor after hitting a wall during a roll
 const STUMBLE_HEAD := 0.45         # eye height while lying on the floor
@@ -76,6 +77,7 @@ var phone: Node3D
 var phone_announced := false   # what the other players have been told about my phone
 var flash_announced := false   # ...and about its flash (waiting room only, in a heist the Handlers get it from the runner state)
 var _remote_flash := false     # (on the copy of the Runner that the Handlers see) his flash
+var _remote_screen: Image      # ...and the last picture of his phone screen
 var phone_ghost: Node3D        # (on the copy of the Runner that the Handlers see) his phone in front of him
 var shake := 0.0
 var move_dir := Vector3.ZERO     # the way he was last moving (a roll goes this way and can't be steered)
@@ -355,10 +357,20 @@ func set_phone_visible(on: bool) -> void:
 		camera.add_child(phone_ghost)
 		phone_ghost.build(true, 2, true)   # layer 2: only the Runner's feed (the first-person view) sees this one
 		phone_ghost.attach_light(flashlight, true)   # his flashlight shines from the back of his phone
+		if _remote_screen != null:
+			phone_ghost.set_screen_image(_remote_screen)
 	phone_ghost.show_ghost(on)
 	if rig != null:
 		rig.set_phone(on)   # ...and the character holds one in his hands for the camera tiles
 	_apply_remote_flash()
+
+# the Handlers' copy of the Runner: a picture of his phone screen arrived (on his phone in the feed and in the hands of his character)
+func set_phone_screen(img: Image) -> void:
+	_remote_screen = img
+	if phone_ghost != null:
+		phone_ghost.set_screen_image(img)
+	if rig != null:
+		rig.set_phone_screen(img)
 
 # the Handlers' copy of the Runner: his phone's flash is on / off (the lit area, and the lamp on the back of the phone)
 func set_flash_visible(on: bool) -> void:
@@ -533,13 +545,19 @@ func _set_stance(st: Stance) -> void:
 	if b != null and b.has_method("set_runner_stance"):
 		b.set_runner_stance(int(st))
 
-# crouch while sprinting: roll forward. Needs the stamina for the whole roll, otherwise nothing happens (he just crouches)
+# crouch while sprinting FORWARD: roll forward. Needs the stamina for the whole roll, otherwise nothing happens (he just crouches).
+# He can only roll the way he is looking: running backwards or sideways (S, or A / D alone) and pressing crouch does not roll.
 func _try_roll() -> void:
 	if input_locked or hiding_box != null or stance != Stance.STAND or not sprinting or exhausted or move_dir == Vector3.ZERO:
 		return
+	var facing := -global_transform.basis.z
+	facing.y = 0.0
+	facing = facing.normalized()
+	if move_dir.dot(facing) < ROLL_FORWARD_MIN:
+		return   # not running forward
 	if stamina < ROLL_DISTANCE * ROLL_DRAIN_PER_METER:
 		return
-	roll_dir = move_dir
+	roll_dir = facing
 	roll_left = ROLL_DISTANCE
 	_set_stance(Stance.ROLL)
 
