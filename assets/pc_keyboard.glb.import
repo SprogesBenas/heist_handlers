@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://d1o4nxgom6xss"
-path="res://.godot/imported/pc_keyboard.glb-4a2c510d48c4d3c24813b2301221e7a0.scn"
+uid="uid://ctvlvq8elq74"
+path="res://.godot/imported/pc_keyboard.glb-72ca5c8e9685f5dd5bd645e051242b6d.scn"
 
 [deps]
 
-source_file="res://assets/pc_keyboard.glb"
-dest_files=["res://.godot/imported/pc_keyboard.glb-4a2c510d48c4d3c24813b2301221e7a0.scn"]
+source_file="res://assets2/pc_keyboard.glb"
+dest_files=["res://.godot/imported/pc_keyboard.glb-72ca5c8e9685f5dd5bd645e051242b6d.scn"]
 
 [params]
 

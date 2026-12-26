@@ -650,7 +650,7 @@ func _free_fov() -> float:
 func _physics_process(delta: float) -> void:
 	if preview:
 		return
-	if mode != Mode.WALK or cursor_free:
+	if mode != Mode.WALK or cursor_free or Net.menu_open:
 		walker.velocity = Vector3.ZERO
 		crouching = false
 		stamina = minf(stamina + PlayerScript.STAMINA_REGEN * delta, PlayerScript.STAMINA_MAX)
@@ -726,7 +726,7 @@ func _update_prompt(delta: float) -> void:
 	var looking := mode == Mode.SEATED or mode == Mode.WALK
 	crosshair.visible = looking and not cursor_free
 	if looking and cursor_free:
-		prompt.text = "Mouse is free: click in the game to go back   |   Esc: free / take the mouse"
+		prompt.text = "Mouse is free: click in the game to go back   |   Esc: menu"
 		return
 	if alert_text != "":
 		prompt.text = alert_text
@@ -744,9 +744,9 @@ func _update_prompt(delta: float) -> void:
 			if cp != "":
 				prompt.text = cp
 			elif _aimed_monitor(center) != -1:
-				prompt.text = "Click: use this monitor   |   Space: stand up   |   Esc: free the mouse"
+				prompt.text = "Click: use this monitor   |   Space: stand up   |   Esc: menu"
 			else:
-				prompt.text = "Look around   |   1 / 2: use a monitor   |   Space: stand up   |   Esc: free the mouse"
+				prompt.text = "Look around   |   1 / 2: use a monitor   |   Space: stand up   |   Esc: menu"
 		Mode.WALK:
 			var target = _look_target()
 			if target == chair_body:
@@ -756,7 +756,7 @@ func _update_prompt(delta: float) -> void:
 			elif _context_prompt(target) != "":
 				prompt.text = _context_prompt(target)
 			else:
-				prompt.text = "WASD: walk   |   look at your chair and press E to sit   |   Esc: free the mouse"
+				prompt.text = "WASD: walk   |   look at your chair and press E to sit   |   Esc: menu"
 		_:
 			prompt.text = "Tab: other monitor   |   Esc: lean back"
 
@@ -808,7 +808,7 @@ func _leave_monitor() -> void:
 
 # ---------- input ----------
 func _input(event: InputEvent) -> void:
-	if preview:
+	if preview or Net.menu_open:   # (the Esc menu is open: the room does not see the keys and clicks)
 		return
 	if event is InputEventKey and event.pressed and not event.echo and (mode == Mode.SEATED or mode == Mode.WALK) and not cursor_free:
 		if phone.is_open and phone.handle_key(event):   # arrow keys, typing in the chat, the games, Esc
@@ -862,11 +862,7 @@ func _input_seated(event: InputEvent) -> void:
 # Esc frees the mouse so the window can be closed; the next click in the game takes it back.
 # Returns true when the event was used up (or while the mouse is free).
 func _handle_cursor(event: InputEvent) -> bool:
-	if event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_ESCAPE:
-		cursor_free = not cursor_free
-		_apply_mouse()
-		get_viewport().set_input_as_handled()
-		return true
+	# (Esc is no longer used here: it opens the Esc menu, see pause_menu.gd)
 	if cursor_free:
 		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 			cursor_free = false

@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://28xu73olinom"
-path="res://.godot/imported/box.glb-758b83cdd13b3c3b4007d6845e209509.scn"
+uid="uid://bgd8ifxm8wth6"
+path="res://.godot/imported/box.glb-0f5c3117b40216e45312b77294145fd2.scn"
 
 [deps]
 
-source_file="res://assets/box.glb"
-dest_files=["res://.godot/imported/box.glb-758b83cdd13b3c3b4007d6845e209509.scn"]
+source_file="res://assets2/box.glb"
+dest_files=["res://.godot/imported/box.glb-0f5c3117b40216e45312b77294145fd2.scn"]
 
 [params]
 

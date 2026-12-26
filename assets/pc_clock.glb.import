@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://cya02tmdvucg4"
-path="res://.godot/imported/pc_clock.glb-f99c0b1937e0e772d30bdfe5edd84f47.scn"
+uid="uid://dywjcqepr3ir4"
+path="res://.godot/imported/pc_clock.glb-ef7344332057adb8209b374f3ad8cd79.scn"
 
 [deps]
 
-source_file="res://assets/pc_clock.glb"
-dest_files=["res://.godot/imported/pc_clock.glb-f99c0b1937e0e772d30bdfe5edd84f47.scn"]
+source_file="res://assets2/pc_clock.glb"
+dest_files=["res://.godot/imported/pc_clock.glb-ef7344332057adb8209b374f3ad8cd79.scn"]
 
 [params]
 

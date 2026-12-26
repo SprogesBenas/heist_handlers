@@ -41,6 +41,10 @@ var roles: Dictionary = {}    # peer_id -> role
 var session: Dictionary = {}   # phase 11: the session (several heists in a row), see scripts/session.gd. Empty = no session
 var my_name := "Player"
 var lobby_id := 0             # Steam lobby ID, 0 when not using Steam
+var lobby_code := ""          # the short code (6 characters) of the Steam lobby: this is what players type to join (the long lobby ID stays the real address)
+const CODE_LENGTH := 6
+const CODE_CHARS := "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L: easy to read out loud
+const CODE_KEY := "hh_code"   # the Steam lobby data key the code is stored under
 var heist_seed := 0
 var level_index := 0   # which entry of LEVEL_FILES the next heist uses (the host picks it)
 var shirt_colors: Dictionary = {}   # peer_id -> Color (the host keeps the master copy and sends it to everybody)
@@ -53,18 +57,37 @@ var _face_sent_at := 0.0
 var _talk_timer := 0.0
 var menu_message := ""   # shown once on the main menu (e.g. "Lost connection to the host.")
 
+var loading: Node = null   # the loading screen (loading_screen.gd)
+var menu_open := false   # the Esc menu is open (pause_menu.gd): players and rooms ignore their input meanwhile
+
 func _ready() -> void:
 	_load_shirt()
 	my_face = FaceScript.default_face()
 	_load_face()
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+	# the loading screen (see loading_screen.gd): created first, so it covers the very first frame of the game
+	var loading_screen := preload("res://scripts/loading_screen.gd").new()
+	loading_screen.name = "Loading"
+	add_child(loading_screen)
+	loading = loading_screen
 	# in-game voice chat (see voice.gd); it must always be named "Voice" so the RPC paths match
 	var voice := preload("res://autoload/voice.gd").new()
 	voice.name = "Voice"
 	add_child(voice)
+	# the Esc menu (leave / settings / back to game), see pause_menu.gd; added after Voice so it sees the keys first
+	var pause := preload("res://scripts/pause_menu.gd").new()
+	pause.name = "PauseMenu"
+	add_child(pause)
 	multiplayer.connected_to_server.connect(_on_connected_to_server)
 	multiplayer.connection_failed.connect(_on_connection_failed)
 	multiplayer.server_disconnected.connect(_on_server_disconnected)
+
+# every change of scene goes through here: the loading screen covers it (see loading_screen.gd)
+func goto_scene(path: String) -> void:
+	if loading != null:
+		loading.goto(path)
+	else:
+		get_tree().change_scene_to_file(path)
 
 func is_online() -> bool:
 	var p := multiplayer.multiplayer_peer
@@ -109,6 +132,8 @@ func _on_lobby_created(result: int, new_lobby_id: int) -> void:
 		steam_error.emit("Could not create Steam lobby (code %d)." % result)
 		return
 	lobby_id = new_lobby_id
+	lobby_code = _make_code()
+	Steam.setLobbyData(new_lobby_id, CODE_KEY, lobby_code)
 	var peer = SteamMultiplayerPeer.new()
 	var err: int = peer.host_with_lobby(new_lobby_id)
 	if err != OK:
@@ -129,18 +154,46 @@ func join_steam(code: String, player_name: String) -> void:
 	if not SteamManager.steam_ok:
 		steam_error.emit("Steam is not running or not logged in.")
 		return
-	var id := code.strip_edges().to_int()
+	var text := code.strip_edges()
+	if text.length() > 10 and text.is_valid_int():   # an old long lobby ID still works
+		_join_lobby_id(text.to_int())
+		return
+	text = text.to_upper().replace(" ", "")
+	if text.length() != CODE_LENGTH:
+		steam_error.emit("The lobby code has %d characters (letters and numbers)." % CODE_LENGTH)
+		return
+	# look for the public lobby that has this code (worldwide: a friend may be far away)
+	Steam.addRequestLobbyListDistanceFilter(Steam.LOBBY_DISTANCE_FILTER_WORLDWIDE)
+	Steam.addRequestLobbyListStringFilter(CODE_KEY, text, Steam.LOBBY_COMPARISON_EQUAL)
+	Steam.addRequestLobbyListResultCountFilter(5)
+	Steam.lobby_match_list.connect(_on_lobby_match_list, CONNECT_ONE_SHOT)
+	Steam.requestLobbyList()
+
+func _on_lobby_match_list(lobbies: Array) -> void:
+	if lobbies.is_empty():
+		steam_error.emit("No game found with that code. Is it right? Is the host still waiting?")
+		return
+	_join_lobby_id(int(lobbies[0]))
+
+func _join_lobby_id(id: int) -> void:
 	if id <= 0:
 		steam_error.emit("That lobby code doesn't look right.")
 		return
 	Steam.lobby_joined.connect(_on_lobby_joined, CONNECT_ONE_SHOT)
 	Steam.joinLobby(id)
 
+func _make_code() -> String:
+	var c := ""
+	for i in CODE_LENGTH:
+		c += CODE_CHARS[randi() % CODE_CHARS.length()]
+	return c
+
 func _on_lobby_joined(joined_lobby: int, _permissions: int, _locked: bool, response: int) -> void:
 	if response != 1:
 		steam_error.emit("Could not join the lobby (code %d). Is the code right?" % response)
 		return
 	lobby_id = joined_lobby
+	lobby_code = Steam.getLobbyData(joined_lobby, CODE_KEY)   # (to show it in the waiting room too)
 	var peer = SteamMultiplayerPeer.new()
 	var err: int = peer.connect_to_lobby(joined_lobby)
 	if err != OK:
@@ -158,6 +211,7 @@ func leave() -> void:
 	if lobby_id != 0 and SteamManager.steam_ok:
 		Steam.leaveLobby(lobby_id)
 	lobby_id = 0
+	lobby_code = ""
 	_reset_lists()
 
 func _reset_lists() -> void:
@@ -441,7 +495,7 @@ func _sync_level(i: int) -> void:
 func _begin_heist(seed_value: int, level: int) -> void:
 	heist_seed = seed_value
 	level_index = clampi(level, 0, LEVEL_FILES.size() - 1)
-	get_tree().change_scene_to_file("res://scenes/building.tscn")
+	goto_scene("res://scenes/building.tscn")
 
 @rpc("authority", "call_local", "reliable")
 func _sync_session(s: Dictionary) -> void:
@@ -450,11 +504,11 @@ func _sync_session(s: Dictionary) -> void:
 
 @rpc("authority", "call_local", "reliable")
 func _goto_shop() -> void:
-	get_tree().change_scene_to_file("res://scenes/shop.tscn")
+	goto_scene("res://scenes/shop.tscn")
 
 @rpc("authority", "call_local", "reliable")
 func _back_to_lobby() -> void:
-	get_tree().change_scene_to_file("res://scenes/waiting_room.tscn")
+	goto_scene("res://scenes/waiting_room.tscn")
 
 @rpc("any_peer", "unreliable")
 func _runner_state(pos: Vector3, yaw: float, pitch: float, light: bool) -> void:

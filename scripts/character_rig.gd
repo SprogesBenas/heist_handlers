@@ -49,6 +49,19 @@ const HEAD_RUN_LAG := 0.35        # radians the head hangs back at full sprint s
 const HEAD_MAX := 0.7             # the head never tilts more than this
 const HEAD_SLIDE := 0.05          # how far the head also slides back / forward (metres per m/s of speed change)
 const SPRINT_SPEED := 6.5
+# --- the head may never be inside a wall (wall_fit = true): the head is a big cube, so a box of its size is tested against the world every frame ---
+const HEAD_BOX_HALF := Vector3(0.5247, 0.525, 0.5247)   # half size of the head mesh (character_teen.glb)
+const HEAD_BOX_CENTER := Vector3(0.0, 0.5, 0.0)         # its middle, in the Head node's space
+const HEAD_WALL_GAP := 0.12       # the head is kept this far from walls (more than the 4 cm the lobby mirror glass sits in front of its wall, so the mirror never cuts into the head)
+const HEAD_PUSH_MAX := 0.8        # the whole body is never moved further than this (metres) to keep the head out of a wall
+const HEAD_PUSH_EASE := 2.0       # m/s: how fast the body slides back to its normal place when the wall is gone
+const LEAN_FIT_ALLOW := 0.06      # leaning towards a wall is allowed as long as it needs no more than this much extra push-back (metres)
+const LEAN_FIT_DEPTH := 0.03     # the head may still be this deep (metres) inside something, in any direction, after the sideways push (looking down next to a box: the head sinks into it from above)
+const TILT_DEPTH := 0.12         # the extra head tilt the others see may poke this deep (metres) into something: the head must turn to where he looks, a little overlap with a box is better than a head that looks the wrong way
+const LEAN_FIT_STEPS := 8         # how many amounts of looking down are tried, from all of it downwards, when the full look-down does not fit
+const LEAN_FIT_FLOOR_Y := 0.1
+const LEAN_FIT_IN := 30.0         # (smoothing speed) per second: how fast the lean is taken back when a wall is in the way (not at once: a jump would show as a twitch)
+const LEAN_FIT_OUT := 3.0         # (smoothing speed) per second: how fast the lean comes back when the wall is gone
 
 const ROLL_TIME := 0.5            # seconds a roll takes. KEEP EQUAL TO ROLL_DISTANCE / ROLL_SPEED in player.gd
 const CROUCH_SCALE := 0.55        # the torso is this tall when crouched (1.0 = standing)
@@ -62,7 +75,17 @@ const PIECE_SHRINK := 0.92        # pieces collide with each other as boxes this
 const WORLD_MASK := 1             # the pieces collide with walls and furniture on this physics layer
 const GETUP_TIME := 0.7           # seconds the pieces take to fly back and reattach
 const MASSES := {"Body": 3.0, "Head": 2.0, "Hand_L": 0.3, "Hand_R": 0.3, "Foot_L": 0.5, "Foot_R": 0.5}
-const SLACK := {"Body": 0.0, "Head": 0.4, "Hand_L": 0.12, "Hand_R": 0.12, "Foot_L": 0.12, "Foot_R": 0.12}   # how far a piece may drift from its joint before the spring pulls
+const SLACK := {"Body": 0.0, "Head": 0.2, "Hand_L": 0.12, "Hand_R": 0.12, "Foot_L": 0.1, "Foot_R": 0.1}   # how far a piece may drift from its joint before the spring pulls
+# --- the knocked-out body: pieces that can be kicked one by one (they all live in WORLD space) ---
+const JOINT_STIFFNESS := 900.0    # spring of the joints (per kg): the pieces stay with the body, but flop (they may drift SLACK from the joint)
+const RECENTRE_RATE := 10.0       # per second: on somebody else's machine the pieces are pulled to where his spot (his head) is
+const KICK_REACH := 0.42          # a walking player's body radius: a piece this close (plus its own size) gets kicked
+const KICK_MIN_SPEED := 0.4       # m/s: walking slower than this towards a piece does not kick it
+const KICK_GAIN := 1.25           # the piece gets this much of the speed of whoever walks into it
+const KICK_MAX := 4.5             # ...but never more than this (m/s): the pieces fly a little way, not across the room
+const KICK_LIFT := 0.5            # a kick also lifts the piece a little (fraction of the kick speed)
+const KICK_SPIN := 2.5            # ...and makes it tumble (rad/s per m/s)
+const KICK_COOLDOWN := 0.12       # seconds before the same piece can be kicked again
 const GETUP_DELAY := {"Body": 0.0, "Foot_L": 0.1, "Foot_R": 0.1, "Hand_L": 0.15, "Hand_R": 0.15, "Head": 0.22}
 # measurements of character_teen.glb (metres): the torso mesh runs from -0.075 to 0.6 above the Body node
 const BODY_BOTTOM := 0.075
@@ -83,11 +106,16 @@ var ragdoll := false              # the pieces are detached and simulated
 var getting_up := 0.0             # 0 = not; otherwise 0..1 progress of the pieces flying back
 var rb := {}                      # name -> physics state of a piece (see _start_ragdoll)
 var getup_from := {}              # name -> Transform3D (rig space) the pieces started flying back from
-var prev_pose := {}               # name -> Transform3D (rig space) last frame, to give the pieces the speed they had
+var prev_pose := {}               # name -> Transform3D (world) last frame, to give the pieces the speed they had
 var prev_dt := 1.0 / 60.0
 var _acc := 0.0
 var _rest_time := 0.0
 var asleep := false
+var owner_moves_node := false     # set by Player: THIS machine moves the character's spot (the others only receive it)
+var knock_impulse := Vector3.ZERO # set by Player just before a fall: the speed the pieces are thrown with (world space)
+var _floor_y := 0.0               # world height of the floor under him while the pieces are simulated
+var _kick_cd := {}                # piece name -> seconds until it can be kicked again
+var _extra_s := 0.0               # (smoothed) how much more the head is tilted down for the others than the wall allows the body to lean
 var shirt_color := Color(-1, -1, -1)   # r < 0 = not set: keep the colour from the model
 var stance := 0                   # 0 stand, 1 crouch, 2 roll, 3 stumble (same numbers as player.gd)
 var tween: Tween
@@ -123,7 +151,17 @@ var phone_node: Node3D
 var phone_light := true           # false: the phone gets no light of its own (the Player copy brings it)
 var flash_on := false             # the phone's flash
 var _screen_img: Image            # the last picture of his phone screen (it is shown on the phone he holds)
+var look_lean_now := 0.0
+var look_head_now := 0.0
 var look_total := 0.0             # how far the head is turned down by looking (torso lean + head tilt), radians; negative = looking up
+var wall_fit := false             # true: the head is pushed out of walls and furniture (set for everybody who walks around: player.gd, the lobby avatars)
+var head_push := Vector3.ZERO     # how far the WHOLE body is moved back so that the head is out of the wall (world space, horizontal)
+var lean_fit := 1.0               # 1 = leans, tilts and wobbles his head fully, 0 = a wall is in the way: stands upright (player.gd uses this for the camera too)
+var cam_look_offset := Vector3.ZERO   # (for player.gd) where looking down (torso lean + head tilt, as the rig really does it, with the wall check) puts the eye, model space
+var cam_offset := Vector3.ZERO    # (for player.gd) how far the head's wobble moves the eye, in model space (+Z = forward of the model)
+var cam_pitch := 0.0              # (for player.gd) the head's wobble tilt, nod forward = positive (the steady lean back of running is left out)
+var cam_roll := 0.0               # (for player.gd) the head's sideways wobble tilt
+var _head_shape := BoxShape3D.new()
 var eye_model := Vector3(0.0, 1.35, 0.0)   # where his eye is right now, in model space (it follows the leaning torso and the tilting head)
 
 # returns false if the model is missing
@@ -353,10 +391,11 @@ func _start_ragdoll() -> void:
 	asleep = false
 	_acc = 0.0
 	_rest_time = 0.0
-	var inv := global_transform.affine_inverse()
+	_kick_cd.clear()
+	_floor_y = global_position.y
 	for n in parts.keys():
 		var node := parts[n] as Node3D
-		var xf: Transform3D = inv * node.global_transform
+		var xf: Transform3D = node.global_transform   # (the pieces are simulated in world space)
 		var box := _part_box(n)
 		var sc := xf.basis.get_scale().abs()
 		var rot := xf.basis.orthonormalized()
@@ -365,15 +404,15 @@ func _start_ragdoll() -> void:
 		var m: float = MASSES[n]
 		var b := {"rot": rot, "scale": sc, "c": c, "h": h, "m": m, "n": n}
 		b["pos"] = xf.origin + rot * (c * sc)
-		# the speed it had a moment ago (so a tumbling roll carries on tumbling as he falls)
-		var v := Vector3.ZERO
+		# the speed it had a moment ago (so a tumbling roll carries on tumbling as he falls), plus the throw
+		var v := knock_impulse
 		var w := Vector3.ZERO
 		if prev_pose.has(n):
 			var pxf: Transform3D = prev_pose[n]
 			var psc := pxf.basis.get_scale().abs()
 			var prot := pxf.basis.orthonormalized()
 			var ppos := pxf.origin + prot * (c * psc)
-			v = (b["pos"] - ppos) / prev_dt
+			v += (b["pos"] - ppos) / prev_dt
 			var q := (rot * prot.inverse()).get_rotation_quaternion()
 			var ang := q.get_angle()
 			if ang > PI:
@@ -383,6 +422,7 @@ func _start_ragdoll() -> void:
 		b["v"] = v.limit_length(10.0)
 		b["w"] = w.limit_length(14.0)
 		rb[n] = b
+	knock_impulse = Vector3.ZERO
 	ragdoll = true
 
 func _inv_inertia(b: Dictionary) -> Basis:
@@ -423,7 +463,7 @@ func _ragdoll_step(dt: float) -> void:
 		if dist > slack and dist > 0.0001:
 			var dir := delta / dist
 			var m: float = b["m"]
-			var k := 600.0 * m
+			var k := JOINT_STIFFNESS * m
 			var cdamp := 2.0 * sqrt(k * m) * 0.5
 			var va: Vector3 = b["v"] + (b["w"] as Vector3).cross(rl)
 			var vt: Vector3 = torso["v"] + (torso["w"] as Vector3).cross(rt)
@@ -453,7 +493,7 @@ func _ragdoll_step(dt: float) -> void:
 				for sy in [-1.0, 1.0]:
 					for sz in [-1.0, 1.0]:
 						var r: Vector3 = rot * Vector3(sx * h.x, sy * h.y, sz * h.z)
-						var py: float = b["pos"].y + r.y
+						var py: float = b["pos"].y + r.y - _floor_y
 						if pass_i == 0:
 							deepest = maxf(deepest, -py)
 						if py >= 0.0:
@@ -592,7 +632,7 @@ func _collide_world(b: Dictionary, iinv: Basis) -> void:
 	shape.size = (b["h"] as Vector3) * (b["scale"] as Vector3) * 2.0
 	var params := PhysicsShapeQueryParameters3D.new()
 	params.shape = shape
-	params.transform = global_transform * Transform3D(rot, b["pos"])
+	params.transform = Transform3D(rot, b["pos"])
 	params.collision_mask = WORLD_MASK
 	params.margin = 0.0
 	var par := get_parent()
@@ -601,7 +641,6 @@ func _collide_world(b: Dictionary, iinv: Basis) -> void:
 	var res := space.collide_shape(params, 24)
 	if res.size() < 2:
 		return
-	var to_rig := global_transform.affine_inverse()
 	var mass: float = b["m"]
 	var push := Vector3.ZERO
 	var deepest := 0.0
@@ -612,13 +651,13 @@ func _collide_world(b: Dictionary, iinv: Basis) -> void:
 		var depth := d.length()
 		if depth < 0.0005:
 			continue
-		var n: Vector3 = (global_transform.basis.inverse() * (d / depth)).normalized()   # the way to move the piece to get out
+		var n: Vector3 = d / depth   # the way to move the piece to get out
 		if n.y > 0.85:
 			continue
 		if depth > deepest:
 			deepest = depth
 			push = n * depth
-		var r: Vector3 = (to_rig * pa) - (b["pos"] as Vector3)
+		var r: Vector3 = pa - (b["pos"] as Vector3)
 		var vc: Vector3 = b["v"] + (b["w"] as Vector3).cross(r)
 		var vn := vc.dot(n)
 		if vn >= 0.0:
@@ -639,11 +678,29 @@ func _collide_world(b: Dictionary, iinv: Basis) -> void:
 
 # the simulation runs in the physics step, because it asks the physics world about walls
 func _physics_process(delta: float) -> void:
-	if not ragdoll or asleep or tumble == null:
+	if not ragdoll or tumble == null:
+		return
+	for k in _kick_cd.keys():
+		_kick_cd[k] = (_kick_cd[k] as float) - delta
+		if _kick_cd[k] <= 0.0:
+			_kick_cd.erase(k)
+	_kick_check()
+	if not owner_moves_node:
+		# somebody else's body: his spot (his head) comes from the network, the pieces are pulled over to it
+		var off := head_offset_world()
+		if off.length() > 0.01:
+			var shift := off * minf(1.0, RECENTRE_RATE * delta)
+			for n in rb:
+				(rb[n] as Dictionary)["pos"] -= shift
+			asleep = false
+			_rest_time = 0.0
+	if asleep:
 		return
 	var n := maxi(1, roundi(delta / RAGDOLL_STEP))
 	for i in n:
 		_ragdoll_step(delta / n)
+	for k in rb:   # walls and furniture: asked once per frame (not per step), it is the expensive part
+		_collide_world(rb[k], _inv_inertia(rb[k]))
 	var still := true
 	for k in rb:
 		if (rb[k]["v"] as Vector3).length() > 0.3 or (rb[k]["w"] as Vector3).length() > 1.2:
@@ -652,19 +709,90 @@ func _physics_process(delta: float) -> void:
 	if _rest_time > 0.4:
 		asleep = true   # lying still: stop calculating
 
+# Kicking: players walking into a piece give THAT piece their speed (the joints then drag the rest along).
+# The walkers are the nodes of the group "kickers": the local player (Player.kick_state) and the other players' bodies of the waiting
+# room (they carry their position and speed as meta values "avatar_pos" / "avatar_vel").
+func _kick_check() -> void:
+	if not is_inside_tree():
+		return
+	var par := get_parent()
+	var my_pos := (par as Node3D).global_position if par is Node3D else global_position
+	for k in get_tree().get_nodes_in_group("kickers"):
+		if k == par or not (k is Node3D) or not (k as Node3D).is_inside_tree():
+			continue
+		var kp: Vector3
+		var kv: Vector3
+		if k.has_method("kick_state"):
+			var st: Array = k.kick_state()
+			kp = st[0]
+			kv = st[1]
+		elif k.has_meta("avatar_vel"):
+			kp = k.get_meta("avatar_pos", Vector3.ZERO)
+			kv = k.get_meta("avatar_vel", Vector3.ZERO)
+		else:
+			continue
+		if Vector2(kp.x - my_pos.x, kp.z - my_pos.z).length() < 0.3:
+			continue   # his own solid body (it sits where his spot is)
+		kv.y = 0.0
+		if kv.length() < KICK_MIN_SPEED:
+			continue
+		for n in rb:
+			if _kick_cd.has(n):
+				continue
+			var b: Dictionary = rb[n]
+			var pp: Vector3 = b["pos"]
+			if pp.y - _floor_y > 1.7:
+				continue
+			var hs: Vector3 = (b["h"] as Vector3) * (b["scale"] as Vector3)
+			var reach := KICK_REACH + Vector2(hs.x, hs.z).length() * 0.7
+			var d := Vector3(pp.x - kp.x, 0.0, pp.z - kp.z)
+			var dist := d.length()
+			if dist > reach or dist < 0.001:
+				continue
+			var dir := d / dist
+			var approach := kv.dot(dir)
+			if approach < KICK_MIN_SPEED:
+				continue
+			kick_piece(n, dir * minf(approach * KICK_GAIN, KICK_MAX), approach)
+			_kick_cd[n] = KICK_COOLDOWN
+
+# gives one piece a kick: it takes this speed (not more than it has already along that direction), jumps a little and tumbles
+func kick_piece(n: String, velocity: Vector3, strength: float) -> void:
+	if not rb.has(n):
+		return
+	var b: Dictionary = rb[n]
+	var dir := velocity.normalized()
+	var cur := (b["v"] as Vector3).dot(dir)
+	var want := velocity.length()
+	if cur < want:
+		b["v"] += dir * (want - cur)
+	b["v"] += Vector3.UP * (strength * KICK_LIFT)
+	b["w"] = ((b["w"] as Vector3) + Vector3.UP.cross(dir) * (strength * KICK_SPIN)).limit_length(12.0)
+	asleep = false
+	_rest_time = 0.0
+
+# where the head is, sideways, compared to the character's spot (world space)
+func head_offset_world() -> Vector3:
+	if not ragdoll or not rb.has("Head"):
+		return Vector3.ZERO
+	var h: Vector3 = rb["Head"]["pos"]
+	var gp := (get_parent() as Node3D).global_position if get_parent() is Node3D else global_position
+	return Vector3(h.x - gp.x, 0.0, h.z - gp.z)
+
 func _ragdoll_apply() -> void:
 	for n in rb:
 		var b: Dictionary = rb[n]
 		var rot: Basis = b["rot"]
 		var origin: Vector3 = b["pos"] - rot * (b["c"] * b["scale"])
-		(parts[n] as Node3D).global_transform = global_transform * Transform3D(rot * Basis.from_scale(b["scale"]), origin)
+		(parts[n] as Node3D).global_transform = Transform3D(rot * Basis.from_scale(b["scale"]), origin)
 
 func _start_getup() -> void:
 	getup_from.clear()
+	var inv := global_transform.affine_inverse()   # (the pieces were in world space, the fly-back is in rig space)
 	for n in rb:
 		var b: Dictionary = rb[n]
 		var rot: Basis = b["rot"]
-		getup_from[n] = Transform3D(rot * Basis.from_scale(b["scale"]), b["pos"] - rot * (b["c"] * b["scale"]))
+		getup_from[n] = inv * Transform3D(rot * Basis.from_scale(b["scale"]), b["pos"] - rot * (b["c"] * b["scale"]))
 	ragdoll = false
 	getting_up = 0.0001
 
@@ -724,10 +852,36 @@ func _process(delta: float) -> void:
 	# looking up / down: the torso leans (forward = looking down, back = looking up) and the head tilts the rest of the way
 	look_s = lerpf(look_s, look_pitch, 1.0 - exp(-14.0 * delta))
 	look_k = move_toward(look_k, 1.0 if stance < 2 else 0.0, delta * 6.0)
-	var look_down := -look_s * look_k   # the model faces +Z, so "nod forward" is a positive turn about X here
+	var look_down_full := -look_s * look_k   # the model faces +Z, so "nod forward" is a positive turn about X here
+
+	# the head springs (the wobble) are updated first, because the wall check below needs to know where the head is going
+	var bob := absf(cos(phase)) * BODY_BOB * k
+	var lean := LEAN * clampf(fwd / SPRINT_SPEED, -0.3, 1.0)
+	var run := clampf(fwd / SPRINT_SPEED, -0.5, 1.0)
+	var nod := sin(2.0 * phase) * 0.06 * k
+	# speeding up throws the head back, stopping throws it forward, then it bounces back upright
+	pitch = _spring(pitch, -run * HEAD_RUN_LAG + nod, HEAD_STIFFNESS, HEAD_DAMPING, delta, -d_fwd * HEAD_KICK)
+	roll = _spring(roll, 0.0, HEAD_STIFFNESS, HEAD_DAMPING, delta, d_side * HEAD_KICK)
+	head_y = _spring(head_y, bob, 120.0, 7.0, delta, 0.0)           # the head bounces a little behind the body
+	head_z = _spring(head_z, 0.0, 80.0, 5.0, delta, -d_fwd * HEAD_SLIDE * 8.0)
+	pitch.x = clampf(pitch.x, -HEAD_MAX, HEAD_MAX)
+	roll.x = clampf(roll.x, -HEAD_MAX, HEAD_MAX)
+	var hz := clampf(head_z.x, -0.15, 0.15)
+	# a wall in front of him: the torso leans less (and the head with it), so head and body stay together
+	_update_lean_fit(delta, lean, look_down_full, squish, hz)
+	# how far he really looks down: all of it, or less when a wall is in the way (the torso leans less AND the head tilts less)
+	var look_down := look_down_full * lean_fit
+	var lean_s := lean * lean_fit                                       # (the sprint lean, the head's forward slide and its forward nod are held back by the wall the same way)
+	var hz_s := hz * lean_fit
+	var pit_s := pitch.x if pitch.x < 0.0 else pitch.x * lean_fit
 	var look_lean := clampf(look_down * 0.5, -0.3, 0.55)
 	var look_head := clampf(look_down - look_lean, -0.9, 0.9)
-	look_total = look_lean + look_head
+	var look_cam := look_lean + look_head                              # how far the head is down for the CAMERA (reduced by a wall, as before)
+	# what the OTHERS see: the head always turns all the way to where he looks, a wall only holds back the lean and the slide of the head
+	var full_lean := clampf(look_down_full * 0.5, -0.3, 0.55)
+	look_total = full_lean + clampf(look_down_full - full_lean, -0.9, 0.9)
+	look_lean_now = look_lean
+	look_head_now = look_head
 	var body_pivot: Vector3 = rest["Body"] + Vector3(0.0, BODY_BOTTOM * squish, 0.0)
 
 	# feet: alternating arcs (they stay on the floor when crouching); when rolling the knees are pulled up
@@ -771,28 +925,27 @@ func _process(delta: float) -> void:
 			phone_node.transform = Transform3D(_phone_basis() * Basis(Vector3.UP, PI), _phone_center())
 
 	# body: hop, squash and stretch, lean, breathing. Crouching / tucking squashes ONLY this (the torso), keeping its bottom where it was.
-	var bob := absf(cos(phase)) * BODY_BOB * k
 	var s := SQUASH * cos(2.0 * phase) * k + 0.015 * sin(time * 2.2) * (1.0 - walk_amount)
-	var lean := LEAN * clampf(fwd / SPRINT_SPEED, -0.3, 1.0)
 	var wide := 1.0 + squish * 0.2   # a squashed torso gets a bit wider
 	(parts["Body"] as Node3D).position = rest["Body"] + Vector3(0.0, bob + BODY_BOTTOM * squish, 0.0)
-	var lean_all := lean + look_lean
+	var lean_all := lean_s + look_lean
 	(parts["Body"] as Node3D).rotation = Vector3(lean_all, 0.0, 0.0)   # the whole rotation, so the torso comes back upright after a fall
 	(parts["Body"] as Node3D).scale = Vector3((1.0 - s * 0.5) * wide, tk * (1.0 + s), (1.0 - s * 0.5) * wide)
 
 	# head: springs (the wobble). It sits lower on the squashed torso; tucked, it is pushed down and the chin goes to the chest.
 	var head := parts["Head"] as Node3D
-	var run := clampf(fwd / SPRINT_SPEED, -0.5, 1.0)
-	var nod := sin(2.0 * phase) * 0.06 * k
-	# speeding up throws the head back, stopping throws it forward, then it bounces back upright
-	pitch = _spring(pitch, -run * HEAD_RUN_LAG + nod, HEAD_STIFFNESS, HEAD_DAMPING, delta, -d_fwd * HEAD_KICK)
-	roll = _spring(roll, 0.0, HEAD_STIFFNESS, HEAD_DAMPING, delta, d_side * HEAD_KICK)
-	head_y = _spring(head_y, bob, 120.0, 7.0, delta, 0.0)           # the head bounces a little behind the body
-	head_z = _spring(head_z, 0.0, 80.0, 5.0, delta, -d_fwd * HEAD_SLIDE * 8.0)
-	pitch.x = clampf(pitch.x, -HEAD_MAX, HEAD_MAX)
-	roll.x = clampf(roll.x, -HEAD_MAX, HEAD_MAX)
-	head.rotation = Vector3(pitch.x + 0.5 * tuck + look_lean + look_head, 0.0, roll.x)
-	head.position = rest["Head"] + Vector3(0.0, head_y.x - TORSO_DROP * squish - 0.12 * tuck + 0.55 * (cos(lean_all) - 1.0), sin(lean_all) * 0.55 + clampf(head_z.x, -0.15, 0.15) + 0.1 * tuck)
+	head.rotation = Vector3(pit_s + 0.5 * tuck + look_cam, 0.0, roll.x)   # (the body, the push-back from walls and the camera all use this one; the extra tilt the others see comes after)
+	head.position = rest["Head"] + Vector3(0.0, head_y.x - TORSO_DROP * squish - 0.12 * tuck + 0.55 * (cos(lean_all) - 1.0), sin(lean_all) * 0.55 + hz_s + 0.1 * tuck)
+	# what the wobble does to the eye (player.gd moves the first-person camera by this): the eye with the wobble minus the eye without it
+	var dyn_pitch := pit_s + run * HEAD_RUN_LAG
+	var eye_rest := _eye_at(0.0, 0.0, 0.0, 0.0, squish, 0.0, 0.0)
+	var eye_look := _eye_at(0.0, 0.0, 0.0, 0.0, squish, look_lean, look_cam)
+	cam_look_offset = eye_look - eye_rest
+	cam_offset = _eye_at(dyn_pitch, roll.x, head_y.x, hz_s, squish, lean_s + look_lean, look_cam) - eye_look
+	cam_pitch = dyn_pitch
+	cam_roll = roll.x
+	_apply_wall_push(delta)
+	_apply_extra_tilt(delta, look_total - look_cam)
 	# his eye: 0.6 m above the base of the head, turned with the head (the phone and the hands hold on to this)
 	eye_model = head.position + Basis(Vector3.RIGHT, look_total) * Vector3(0.0, 0.6, 0.0)
 
@@ -803,10 +956,175 @@ func _process(delta: float) -> void:
 	if getting_up > 0.0:
 		_getup_apply(delta)
 	# remember where everything is, to give the pieces this speed if he falls next frame
-	var inv := global_transform.affine_inverse()
 	for n in parts.keys():
-		prev_pose[n] = inv * (parts[n] as Node3D).global_transform
+		prev_pose[n] = (parts[n] as Node3D).global_transform
 	prev_dt = delta
+
+# where the eye is (model space) for given wobble values; look_lean / look_head (the player's own looking) are the same for both calls
+func _eye_at(p: float, r: float, hy: float, hz: float, squish: float, lean_all: float, look: float) -> Vector3:
+	var base: Vector3 = rest["Head"] + Vector3(0.0, hy - TORSO_DROP * squish - 0.12 * tuck + 0.55 * (cos(lean_all) - 1.0), sin(lean_all) * 0.55 + hz + 0.1 * tuck)
+	var rot := Basis(Vector3.RIGHT, p + 0.5 * tuck + look) * Basis(Vector3.BACK, r)
+	return base + rot * Vector3(0.0, 0.6, 0.0)
+
+# ---------- the head and walls ----------
+# The head is a big cube (wider than the body). Two things keep it out of walls and furniture, and keep it attached to the body:
+#  1. _update_lean_fit: when looking down would swing the head into a wall, the torso leans less and the head tilts less (lean_fit goes towards 0);
+#  2. _apply_wall_push: what is still in the wall afterwards (the head alone is wider than the body) is solved by moving the WHOLE
+#     character back from the wall (the 'turn' node), so the head never separates from the body. The real position (the capsule) is not changed.
+# Floors, ceilings and table tops are ignored.
+func _model_xf_noshift() -> Transform3D:
+	return global_transform * tumble.transform * Transform3D(turn.basis, Vector3(0.0, -TUMBLE_HEIGHT, 0.0)) * model.transform
+
+# where the head would be (model space position, rotation) if he looked down 'down_full' radians, scaled by kk (1 = all of it)
+func _head_pose(kk: float, lean: float, down_full: float, squish: float, hz: float) -> Array:
+	var dk := down_full * kk
+	var ll := clampf(dk * 0.5, -0.3, 0.55)
+	var lh := clampf(dk - ll, -0.9, 0.9)
+	var la := lean * kk + ll
+	var pit := pitch.x if pitch.x < 0.0 else pitch.x * kk
+	var pos: Vector3 = rest["Head"] + Vector3(0.0, head_y.x - TORSO_DROP * squish - 0.12 * tuck + 0.55 * (cos(la) - 1.0), sin(la) * 0.55 + hz * kk + 0.1 * tuck)
+	return [pos, Basis.from_euler(Vector3(pit + 0.5 * tuck + ll + lh, 0.0, roll.x))]
+
+func _wall_fit_active() -> bool:
+	return wall_fit and is_inside_tree() and stance < 2 and not ragdoll and getting_up <= 0.0 and model != null
+
+# How far the body has to move (world space, horizontal) for the head (at local_pos / rot in model space) to be out of every wall.
+func _solve_push(local_pos: Vector3, rot: Basis, start: Vector3) -> Vector3:
+	var space := get_world_3d().direct_space_state
+	if space == null:
+		return start
+	_head_shape.size = HEAD_BOX_HALF * 2.0 + Vector3.ONE * (HEAD_WALL_GAP * 2.0)
+	var params := PhysicsShapeQueryParameters3D.new()
+	params.shape = _head_shape
+	params.collision_mask = WORLD_MASK
+	params.margin = 0.0
+	var par := get_parent()
+	if par is CollisionObject3D:
+		params.exclude = [(par as CollisionObject3D).get_rid()]
+	var mx := _model_xf_noshift()
+	var mb := mx.basis.orthonormalized()
+	var hb := mb * rot
+	var push := start
+	for i in 5:
+		var centre := mx.origin + mb * local_pos + push + hb * HEAD_BOX_CENTER
+		params.transform = Transform3D(hb, centre)
+		var res := space.collide_shape(params, 16)
+		var best := Vector3.ZERO
+		for k in range(0, res.size() - 1, 2):
+			var d: Vector3 = (res[k + 1] as Vector3) - (res[k] as Vector3)
+			var depth := d.length()
+			if depth < 0.001 or absf(d.y / depth) > 0.85:
+				continue
+			d.y = 0.0
+			if d.length() > best.length():
+				best = d
+		if best == Vector3.ZERO:
+			break
+		push += best
+		if push.length() >= HEAD_PUSH_MAX:
+			return push.limit_length(HEAD_PUSH_MAX)
+	return push
+
+# how deep the head (at local_pos / rot in model space, with the body moved by 'push') is still inside something, in ANY direction.
+# _solve_push only moves the body sideways, so a head that sinks DOWN into a box (looking down next to it) is not seen by it: this is.
+func _leftover(local_pos: Vector3, rot: Basis, push: Vector3) -> float:
+	var space := get_world_3d().direct_space_state
+	if space == null:
+		return 0.0
+	_head_shape.size = HEAD_BOX_HALF * 2.0 + Vector3.ONE * (HEAD_WALL_GAP * 2.0)
+	var params := PhysicsShapeQueryParameters3D.new()
+	params.shape = _head_shape
+	params.collision_mask = WORLD_MASK
+	params.margin = 0.0
+	var par := get_parent()
+	if par is CollisionObject3D:
+		params.exclude = [(par as CollisionObject3D).get_rid()]
+	var mx := _model_xf_noshift()
+	var mb := mx.basis.orthonormalized()
+	var hb := mb * rot
+	params.transform = Transform3D(hb, mx.origin + mb * local_pos + push + hb * HEAD_BOX_CENTER)
+	var res := space.collide_shape(params, 16)
+	var worst := 0.0
+	for k in range(0, res.size() - 1, 2):
+		var other: Vector3 = res[k + 1]
+		if other.y < LEAN_FIT_FLOOR_Y:
+			continue   # the floor is not a wall
+		worst = maxf(worst, ((res[k + 1] as Vector3) - (res[k] as Vector3)).length())
+	return worst
+
+# Is this look-down pose fine? kk = how much of the look-down is used (1 = all). Fine = the body is not pushed back more than standing upright
+# needs (+ LEAN_FIT_ALLOW) AND the head, after that push, is not in anything (LEAN_FIT_DEPTH).
+func _pose_ok(kk: float, lean: float, down_full: float, squish: float, hz: float, allowed: float) -> bool:
+	var pose := _head_pose(kk, lean, down_full, squish, hz)
+	var push := _solve_push(pose[0], pose[1], Vector3.ZERO)
+	if push.length() > allowed:
+		return false
+	return _leftover(pose[0], pose[1], push) <= LEAN_FIT_DEPTH
+
+func _push_for(kk: float, lean: float, down_full: float, squish: float, hz: float) -> float:
+	var pose := _head_pose(kk, lean, down_full, squish, hz)
+	return _solve_push(pose[0], pose[1], Vector3.ZERO).length()
+
+func _update_lean_fit(delta: float, lean: float, down_full: float, squish: float, hz: float) -> void:
+	var target := 1.0
+	if _wall_fit_active():
+		var allowed := _push_for(0.0, lean, down_full, squish, hz) + LEAN_FIT_ALLOW
+		if not _pose_ok(1.0, lean, down_full, squish, hz, allowed):
+			# Looking down all the way puts the head in a wall or in a box. Looking down is not a steady thing (the head can swing
+			# round the corner of a box and be fine at 100% and in the box at 50%), so go down from 100% in steps and take the first
+			# amount that is fine, then refine it by halving.
+			target = 0.0
+			var hi := 1.0
+			for i in range(1, LEAN_FIT_STEPS + 1):
+				var kk := 1.0 - float(i) / float(LEAN_FIT_STEPS)
+				if _pose_ok(kk, lean, down_full, squish, hz, allowed):
+					var lo := kk
+					for j in 3:
+						var mid := (lo + hi) * 0.5
+						if _pose_ok(mid, lean, down_full, squish, hz, allowed):
+							lo = mid
+						else:
+							hi = mid
+					target = lo
+					break
+				hi = kk
+	lean_fit = lerpf(lean_fit, target, 1.0 - exp(-delta * (LEAN_FIT_IN if target < lean_fit else LEAN_FIT_OUT)))   # (smooth: no stepping when the target jumps about)   # (what is still in the wall meanwhile is pushed out by _apply_wall_push)
+
+# What the OTHERS see: his head always turns all the way down to where he looks. A wall only holds back the lean and the slide of the head (and with them
+# the camera): so the extra tilt is turned about the MIDDLE of the head (it stays where it is), and made smaller if its corners would go into something.
+func _apply_extra_tilt(delta: float, extra: float) -> void:
+	var head := parts["Head"] as Node3D
+	var target := extra
+	var base_basis := Basis.from_euler(head.rotation)
+	var base_pos := head.position
+	var c := HEAD_BOX_CENTER
+	if absf(extra) > 0.01 and _wall_fit_active():
+		target = 0.0
+		for f in [1.0, 0.8, 0.6, 0.4, 0.2]:
+			var rot := Basis(Vector3.RIGHT, extra * f) * base_basis
+			if _leftover(base_pos + base_basis * c - rot * c, rot, head_push) <= TILT_DEPTH:
+				target = extra * f
+				break
+	_extra_s = lerpf(_extra_s, target, 1.0 - exp(-delta * (40.0 if absf(target) < absf(_extra_s) else 8.0)))
+	if absf(_extra_s) < 0.002:
+		_extra_s = 0.0
+		return
+	var sc := head.scale
+	var nb := Basis(Vector3.RIGHT, _extra_s) * base_basis
+	head.position = base_pos + base_basis * c - nb * c
+	head.basis = nb * Basis.from_scale(sc)
+
+func _apply_wall_push(delta: float) -> void:
+	var head := parts["Head"] as Node3D
+	var start := head_push.move_toward(Vector3.ZERO, delta * HEAD_PUSH_EASE)   # (pushed out again below if the wall is still there)
+	if _wall_fit_active():
+		head_push = _solve_push(head.position, Basis.from_euler(head.rotation), start)
+	elif stance >= 2 or ragdoll:
+		head_push = Vector3.ZERO
+	else:
+		head_push = start
+	var local := global_transform.basis.orthonormalized().inverse() * Vector3(head_push.x, 0.0, head_push.z)
+	turn.position = Vector3(local.x, -TUMBLE_HEIGHT, local.z)
 
 # one step of a spring: returns [value, velocity]. 'kick' is an instant push of the velocity (a change of speed).
 func _spring(st: Vector2, target: float, stiffness: float, damping: float, delta: float, kick := 0.0) -> Vector2:

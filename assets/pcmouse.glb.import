@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://cex126kgdqkwx"
-path="res://.godot/imported/pcmouse.glb-b5f4572cf547cd798aab6c4c5abf891f.scn"
+uid="uid://dekirw1unnt0p"
+path="res://.godot/imported/pcmouse.glb-73a946e4f69d8adbb1ff8f38a3671f4d.scn"
 
 [deps]
 
-source_file="res://assets/pcmouse.glb"
-dest_files=["res://.godot/imported/pcmouse.glb-b5f4572cf547cd798aab6c4c5abf891f.scn"]
+source_file="res://assets2/pcmouse.glb"
+dest_files=["res://.godot/imported/pcmouse.glb-73a946e4f69d8adbb1ff8f38a3671f4d.scn"]
 
 [params]
 

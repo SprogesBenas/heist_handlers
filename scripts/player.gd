@@ -8,13 +8,14 @@ const STAMINA_REGEN := 20.0     # per second, only while standing still or hidin
 const STAMINA_RESUME := 25.0    # after running out you can't sprint again until you have this much
 # crouching and rolling
 const CROUCH_SPEED_FACTOR := 0.5   # crouching halves the walking speed, and you can't sprint while crouched
-const CROUCH_HEAD := 1.0           # eye height while crouched
 const ROLL_FORWARD_MIN := 0.6      # a roll only starts when he is running (at most ~53 degrees) towards where he is LOOKING: no rolls backwards or sideways
 const ROLL_DISTANCE := 5.0         # metres a roll carries him
 const ROLL_SPEED := 10.0           # m/s during the roll: a dash, much faster than sprinting (6.5), so a 5 m roll takes half a second. (character_rig.gd ROLL_TIME must equal ROLL_DISTANCE / ROLL_SPEED)
 const ROLL_DRAIN_PER_METER := SPRINT_DRAIN / SPRINT_SPEED   # stamina per metre is the same as sprinting, so a 5 m roll costs what 5 m of sprinting costs
 const STUMBLE_TIME := 2.0          # seconds on the floor after hitting a wall during a roll
 const STUMBLE_HEAD := 0.45         # eye height while lying on the floor
+const KO_FOLLOW := 14.0            # per second: while knocked out, his spot follows his head (he gets up where his head is)
+const KO_EYE := Vector3(0.0, 0.5, 0.15)   # the camera while knocked out: inside the head cube (middle, a little forward) in the head's own space
 const STUMBLE_BOUNCE := 2.0        # m/s he is thrown back off the wall
 # --- bumping into other players (in the waiting room) ---
 # The other players are shown as 'avatar' bodies (layer 2, see waiting_room.gd) that carry their speed in the meta value "avatar_vel"
@@ -41,17 +42,29 @@ const HEAD_HEIGHT := 1.6
 const EYE_OFFSET := -0.25          # the camera sits this far below HEAD_HEIGHT, so the eyes are at 1.35 m everywhere
 const FOV := 75.0                  # vertical field of view of every walking camera
 const STAND_EYE := HEAD_HEIGHT + EYE_OFFSET   # 1.35 m
+# crouching: the head goes down exactly as far as the character's own head does (his torso squashes, see character_rig.gd), so the eye is at about 1.11 m.
+# For a lower or higher crouch set a number here instead, e.g. 1.2 (HEAD_HEIGHT - 0.4).
+const RigScript := preload("res://scripts/character_rig.gd")
+const CROUCH_HEAD := HEAD_HEIGHT - RigScript.TORSO_DROP * (1.0 - RigScript.CROUCH_SCALE)
+# the camera wobbles like the character's head (the springs in character_rig.gd): 0 = off, 1 = exactly like the head, more = wilder
+const CAM_WOBBLE_TILT := 0.5       # the nodding / sideways tilt of the view
+const CAM_WOBBLE_MOVE := 0.5       # the eye moving with the head (bobbing, hanging back, shooting forward)
 const SEND_INTERVAL := 1.0 / 30.0
 
 # true = this is just a "ghost" of the Runner shown to Handlers
 var is_remote := false
 var lobby_mode := false   # true in the waiting room: moves like the Runner, but nothing is sent to the Net's runner_state (waiting_room.gd syncs it)
-var input_locked := false
+var input_locked := false:   # no walking, looking or keys (a panel is open); also while the Esc menu is open
+	get:
+		return input_locked or Net.menu_open
+	set(value):
+		input_locked = value
 
 @onready var head: Node3D = $Head
 @onready var camera: Camera3D = $Head/Camera3D
 @onready var flashlight: SpotLight3D = $Head/Camera3D/Flashlight
 
+var cam_pivot: Node3D            # the camera hangs from this (it carries the head wobble, the camera itself keeps the stance / roll / sabotage tilt)
 var interact_ray := RayCast3D.new()
 var send_timer := 0.0
 
@@ -98,6 +111,9 @@ var _saved_layer := 0
 var _saved_mask := 0
 
 func _ready() -> void:
+	cam_pivot = Node3D.new()
+	head.add_child(cam_pivot)
+	camera.reparent(cam_pivot, false)
 	camera.keep_aspect = Camera3D.KEEP_HEIGHT
 	camera.fov = FOV
 	camera.cull_mask = 1048575 & ~8   # visibility layer 4 holds the laser beams: the Runner can never see them
@@ -107,9 +123,12 @@ func _ready() -> void:
 	r.phone_light = false   # the phone's light is the player's flashlight (it sits on the phone, see phone.attach_light)
 	if r.build():
 		rig = r
-		body_mesh = r
+		rig.owner_moves_node = not is_remote   # this machine moves his spot while he lies knocked out (it follows the head)
 		if not is_remote:
-			r.set_process(false)   # the Runner never sees his own body, only the Handlers' copy of him walks
+			add_to_group("kickers")
+		body_mesh = r
+		r.process_priority = -10   # the rig works out the head BEFORE the camera reads it (same frame: the camera never lags behind the head)
+		r.wall_fit = true   # his head never goes into a wall (others see it; the Runner's own rig also gives the camera its head wobble, he just never sees the body)
 	else:
 		r.queue_free()
 		var mesh := CapsuleMesh.new()
@@ -196,20 +215,27 @@ func _ready() -> void:
 # so the camera and the character's head always end up in the same place.
 const EYE_BODY_LEVER := 0.55       # hips -> base of the head
 const EYE_HEAD_LEVER := 0.6        # base of the head -> eye
+const CAM_FOLLOW := 12.0           # per second: how fast the camera follows the head's lean and its push-back from walls. The head (what the others see) reacts at once, the camera
+								   # a moment later: turning on the spot next to a box swings the big head's corners into the box, and the camera must not lurch with every corner.
+const CAM_PUSH_RELEASE := 1.5      # m/s: how fast the camera slides back to where the head wants it once the wall is out of the way
+const CAM_PUSH_MAX := 0.7          # a wall never pushes the camera further than this
 const EYE_RADIUS := 0.22           # the camera is treated as a ball this big: it stops this far from walls (more than the near plane needs)
 var eye_base := Vector3(0.0, EYE_OFFSET, 0.0)   # where the camera sits in the head when he looks straight ahead
 var _lean_k := 1.0
-var _eye_fit := 1.0                # 1 = the camera is where the lean puts it, less = held back by a wall
+var _look_off_s := Vector3.ZERO      # (smoothed, see CAM_FOLLOW)
+var _wall_push_s := Vector3.ZERO
+var _cam_push := Vector3.ZERO        # how far a wall pushes the camera away from where the head wants it (world space)
 var _eye_ball := SphereShape3D.new()
 
 # How far the eye moves from its straight-ahead spot when the head is pitched: x = 0, y = up/down, z = forward (-Z) / back (+Z).
 # This is in the BODY's frame (it only turns with the yaw, not with the pitch).
-func _eye_lean_offset(pitch: float) -> Vector3:
-	var down := -pitch
+func _eye_lean_offset(pitch: float, fit := 1.0) -> Vector3:   # fit < 1: a wall is in the way, the body leans less (the rig decides, see character_rig.gd lean_fit)
+	var down := -pitch * fit
 	var lean := clampf(down * 0.5, -0.3, 0.55)               # the same split between torso lean and head tilt as the character
 	var tilt := lean + clampf(down - lean, -0.9, 0.9)
-	var fwd := EYE_BODY_LEVER * sin(lean) + EYE_HEAD_LEVER * sin(tilt)
-	var dy := EYE_BODY_LEVER * (cos(lean) - 1.0) + EYE_HEAD_LEVER * (cos(tilt) - 1.0)
+	var lean_k := lean
+	var fwd := EYE_BODY_LEVER * sin(lean_k) + EYE_HEAD_LEVER * sin(tilt)
+	var dy := EYE_BODY_LEVER * (cos(lean_k) - 1.0) + EYE_HEAD_LEVER * (cos(tilt) - 1.0)
 	return Vector3(0.0, dy, -fwd)
 
 func _process(delta: float) -> void:
@@ -228,38 +254,73 @@ func _process(delta: float) -> void:
 	_lean_k = move_toward(_lean_k, 1.0 if (stance < Stance.ROLL and hiding_box == null) else 0.0, delta * 6.0)
 	eye_base.y = 0.0 if (hiding_box != null or ghost_hidden) else EYE_OFFSET   # (in a box the eyes stay at the peek holes)
 	var pitch := head.rotation.x
-	var d := _eye_lean_offset(pitch) * _lean_k
+	var wob := Vector3.ZERO
+	var wob_rot := Vector3.ZERO
+	var look_off := _eye_lean_offset(pitch, rig.lean_fit if rig != null else 1.0)
+	var wall_push := Vector3.ZERO   # the rig moves the whole body back from a wall so its big head is out of it; the camera goes with it
+	var wobble_on := GameSettings.camera_wobble
+	if rig != null and not rig.ragdoll:
+		if hiding_box == null and not ghost_hidden:
+			wall_push = Vector3(rig.head_push.x, 0.0, rig.head_push.z) * _lean_k
+		if wobble_on:
+			# where the character's head REALLY is when he looks down (torso lean + head tilt + the wall check): the camera takes it from the rig
+			look_off = Vector3(-rig.cam_look_offset.x, rig.cam_look_offset.y, -rig.cam_look_offset.z)
+			# the head's wobble: the eye moves and the view tilts with it (the model faces +Z, the body -Z, so x and z flip)
+			wob = Vector3(-rig.cam_offset.x, rig.cam_offset.y, -rig.cam_offset.z) * CAM_WOBBLE_MOVE
+			wob_rot = Vector3(-rig.cam_pitch, 0.0, -rig.cam_roll) * CAM_WOBBLE_TILT
+		# (wobble off, in the Esc menu: the view only follows where he looks, like before the wobble existed: look_off stays the plain look lean)
+	var kf := 1.0 - exp(-delta * CAM_FOLLOW)
+	_wall_push_s = _wall_push_s.lerp(wall_push, kf)
+	wall_push = _wall_push_s
+	if wobble_on:
+		_look_off_s = _look_off_s.lerp(look_off, kf)
+		look_off = _look_off_s
+	else:
+		_look_off_s = look_off
+	var d := (look_off + wob) * _lean_k
 	# The camera is a child of the pitched head, so the eye's spot (given in the body's frame) has to be turned back by the pitch.
 	# (Both the straight-ahead spot and the lean: turning only the lean left the eye drifting the wrong way.)
 	var to_head := Basis(Vector3.RIGHT, -pitch)
 	var local_from := to_head * eye_base
 	var local_to := to_head * (eye_base + d)
-	var fit := 1.0
-	if d.length() > 0.03 and is_inside_tree():
-		# Walls, furniture, the floor: the eye may not go into them. A ball the size of the camera's view is moved from the
-		# straight-ahead eye to where the lean wants it; where it stops, the camera stops (a thin line could slip past a corner).
-		var gt := head.global_transform
-		var from_w := gt * local_from
-		var to_w := gt * local_to
+	# Walls, furniture, the floor: the eye may not go into them. The camera is a ball; where the head wants the eye (lean + wobble) the ball is
+	# PUSHED OUT of whatever it is in, by the shortest way. That is continuous: when the wobble swings the eye towards an object the camera
+	# slides along it, it never snaps (the old all-or-nothing 'stop on the line' flipped between 0 and 1 with every swing of the wobble).
+	# Pushed in at once (never see through), released slowly (CAM_PUSH_RELEASE), so it also does not twitch when the wobble swings back.
+	var gt := head.global_transform
+	var want_w := gt * local_to + wall_push
+	if is_inside_tree() and _lean_k > 0.02 and hiding_box == null and not ghost_hidden:
+		_cam_push = _cam_push.move_toward(Vector3.ZERO, delta * CAM_PUSH_RELEASE)
 		var space := get_world_3d().direct_space_state
 		var qp := PhysicsShapeQueryParameters3D.new()
 		qp.shape = _eye_ball
-		qp.transform = Transform3D(Basis.IDENTITY, from_w)
 		qp.collision_mask = 1
 		qp.exclude = [get_rid()]
-		if not space.intersect_shape(qp, 1).is_empty():
-			fit = 0.0                                          # already touching something: no lean at all
-		else:
-			qp.motion = to_w - from_w
-			var res := space.cast_motion(qp)
-			if res.size() >= 1:
-				fit = clampf(res[0], 0.0, 1.0)
-	if fit < _eye_fit:
-		_eye_fit = fit                                         # something is in the way: stop at once, never see through it
+		var p := want_w + _cam_push
+		for i in 4:
+			qp.transform = Transform3D(Basis.IDENTITY, p)
+			var res := space.collide_shape(qp, 8)
+			var best := Vector3.ZERO
+			for k in range(0, res.size() - 1, 2):
+				var dd: Vector3 = (res[k + 1] as Vector3) - (res[k] as Vector3)
+				if dd.length() > best.length():
+					best = dd
+			if best == Vector3.ZERO:
+				break
+			p += best
+		# safety against tunnelling (a very thin wall): the line from the straight-ahead eye to the camera may not cross anything
+		var rq := PhysicsRayQueryParameters3D.create(gt * local_from, p, 1)
+		rq.exclude = [get_rid()]
+		var hit := space.intersect_ray(rq)
+		if not hit.is_empty():
+			p = (hit["position"] as Vector3) + (hit["normal"] as Vector3) * EYE_RADIUS
+		_cam_push = (p - want_w).limit_length(CAM_PUSH_MAX)
+		local_to = gt.affine_inverse() * (want_w + _cam_push)
 	else:
-		_eye_fit = move_toward(_eye_fit, fit, delta * 4.0)     # the way is free again: ease out
-	local_to = local_from.lerp(local_to, _eye_fit)
-	camera.position = local_to
+		_cam_push = Vector3.ZERO
+	cam_pivot.position = local_to
+	cam_pivot.rotation = wob_rot * _lean_k
+	camera.position = Vector3.ZERO
 	if not is_remote:
 		if phone != null and phone.is_open != phone_announced:
 			phone_announced = phone.is_open   # the Handlers see him holding it (his feed and the cameras)
@@ -270,6 +331,7 @@ func _process(delta: float) -> void:
 		_sab_tick(delta)
 		if shake > 0.0:
 			camera.position += Vector3(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0), 0.0) * shake * 0.05
+	_apply_ko_camera()
 
 # ---------- sabotage events (phase 9, started by sabotage.gd) ----------
 func sab_start(type: int) -> void:
@@ -427,8 +489,6 @@ func _unhandled_input(event: InputEvent) -> void:
 				_try_interact()
 		elif event.physical_keycode == KEY_C or event.physical_keycode == KEY_CTRL:
 			_try_roll()   # crouch while sprinting = roll
-		elif event.physical_keycode == KEY_ESCAPE:
-			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	elif event is InputEventMouseButton and event.pressed:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
@@ -544,6 +604,8 @@ func _set_stance(st: Stance) -> void:
 	var b := get_parent()
 	if b != null and b.has_method("set_runner_stance"):
 		b.set_runner_stance(int(st))
+	if rig != null and not is_remote and (st == Stance.STUMBLE or rig.stance == 3):
+		rig.set_stance(3 if st == Stance.STUMBLE else 0)   # (his own body falls too: the head camera and getting up at the head need it. In the waiting room this was done already)
 
 # crouch while sprinting FORWARD: roll forward. Needs the stamina for the whole roll, otherwise nothing happens (he just crouches).
 # He can only roll the way he is looking: running backwards or sideways (S, or A / D alone) and pressing crouch does not roll.
@@ -661,6 +723,8 @@ func _start_stumble(wall_normal: Vector3) -> void:
 	var away := Vector3(wall_normal.x, 0.0, wall_normal.z).normalized()
 	knock = away * STUMBLE_BOUNCE
 	camera.rotation.x = wrapf(camera.rotation.x, -PI, PI)   # (he may be upside down in the middle of the turn: go to the nearest upright, don't spin back)
+	if rig != null:
+		rig.knock_impulse = knock   # the pieces are thrown away from the wall
 	_set_stance(Stance.STUMBLE)
 	# the eye drops to the floor and bounces there; looking is locked, so the camera just tips towards the ground
 	if _fall_tween != null:
@@ -668,6 +732,49 @@ func _start_stumble(wall_normal: Vector3) -> void:
 	_fall_tween = create_tween().set_parallel(true)
 	_fall_tween.tween_property(head, "position:y", STUMBLE_HEAD, 0.5).set_trans(Tween.TRANS_BOUNCE).set_ease(Tween.EASE_OUT)
 	_fall_tween.tween_property(camera, "rotation:x", -0.5, 0.4)
+
+# Hit by a thrown rock (the waiting room calls this on the machine of the player who was hit). He falls exactly like after hitting a wall
+# in a roll (STUMBLE_TIME seconds on the floor, thrown a little way along the rock's direction). Returns false when nothing happened:
+# he is already down (hits do NOT stack: the timer is never extended) or he is hiding in a box.
+func rock_hit(rock_dir: Vector3) -> bool:
+	if is_remote or hiding_box != null or stance == Stance.STUMBLE:
+		return false
+	roll_left = 0.0   # (a roll in progress is over)
+	var away := Vector3(rock_dir.x, 0.0, rock_dir.z)
+	if away.length() < 0.01:
+		away = -global_transform.basis.z
+	_start_stumble(away.normalized())
+	return true
+
+# Knocked out: his spot (what he will stand up on) follows his HEAD, so he gets up where his head is. (The pieces are simulated in world space:
+# they don't care where the spot is. Other players kicking the pieces is handled by the rig, see CharacterRig._kick_check.)
+func _follow_head(delta: float) -> void:
+	if rig == null or not rig.ragdoll:
+		return
+	var want: Vector3 = rig.head_offset_world() * minf(1.0, KO_FOLLOW * delta)
+	if want.length() > 0.001:
+		move_and_collide(want)
+
+# the walking players are kickers for lying bodies (see CharacterRig._kick_check)
+func kick_state() -> Array:
+	var v := get_real_velocity()
+	return [global_position, Vector3(v.x, 0.0, v.z)]
+
+# Knocked out: the camera is INSIDE the head, exactly where the head is and looking where it looks (so being kicked around is felt).
+# Getting up: the view eases back to the normal one while the pieces fly back.
+func _apply_ko_camera() -> void:
+	if rig == null or not rig.parts.has("Head"):
+		return
+	var w := 0.0
+	if stance == Stance.STUMBLE and rig.ragdoll:
+		w = 1.0
+	elif rig.getting_up > 0.0:
+		w = 1.0 - smoothstep(0.0, 1.0, rig.getting_up)
+	if w <= 0.001:
+		return
+	var hx: Transform3D = (rig.parts["Head"] as Node3D).global_transform
+	var ko := Transform3D(hx.basis.orthonormalized() * Basis(Vector3.UP, PI), hx * KO_EYE)   # (the face looks along the head's +Z, a camera looks along -Z)
+	camera.global_transform = camera.global_transform.interpolate_with(ko, w)
 
 func _update_stance_visual(delta: float) -> void:
 	if stance == Stance.STUMBLE:
@@ -701,13 +808,12 @@ func _physics_process(delta: float) -> void:
 		_send_state(delta)
 		return
 	if stance == Stance.STUMBLE:
-		# on the floor: thrown back a little (fading out), no stamina comes back and he can't look around
-		knock = knock.move_toward(Vector3.ZERO, STUMBLE_BOUNCE * 5.0 * delta)
-		shove = shove.move_toward(Vector3.ZERO, SHOVE_DECEL * delta)
-		velocity.x = knock.x + shove.x   # (people can still push him around while he's down)
-		velocity.z = knock.z + shove.z
+		# on the floor: no stamina comes back and he can't look around. The pieces were thrown when he fell (see _start_stumble); now the
+		# spot he will stand up on just follows his head.
+		velocity.x = 0.0
+		velocity.z = 0.0
 		move_and_slide()
-		_bump_avatars(knock)
+		_follow_head(delta)
 		stumble_left -= delta
 		if stumble_left <= 0.0:
 			if _fall_tween != null:

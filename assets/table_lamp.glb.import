@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://lth42b2yjc45"
-path="res://.godot/imported/table_lamp.glb-5f4baeb40c89c06b6104d0d844236d00.scn"
+uid="uid://cwu3ha27cvbf2"
+path="res://.godot/imported/table_lamp.glb-f099de511c1b1c9d921b37320a011c30.scn"
 
 [deps]
 
-source_file="res://assets/table_lamp.glb"
-dest_files=["res://.godot/imported/table_lamp.glb-5f4baeb40c89c06b6104d0d844236d00.scn"]
+source_file="res://assets2/table_lamp.glb"
+dest_files=["res://.godot/imported/table_lamp.glb-f099de511c1b1c9d921b37320a011c30.scn"]
 
 [params]
 

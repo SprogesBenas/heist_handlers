@@ -1,57 +1,56 @@
 extends RefCounted
-# LEVEL 4 - generated playtest level. Same file format as level_01.gd (see the comments there).
+# LEVEL 4 - Two Wings. Target: HR. Same file format as level_01.gd (see the comments there).
 
-const NAME := "Level 4"
+const NAME := "Level 4 - Two Wings"
 
 const TIME_LIMIT := 1080.0
 
 # Legend: # wall . floor D door l lamp P start/escape elevator E FAKE elevator (looks like P, does nothing) T target 1-8 cameras
 const MAP := [
-	"###################################",
-	"#################E#################",
-	"################...################",
-	"###............#.l.####.........###",
-	"###............#...####.........###",
-	"###..l....l....#...####..l....l.###",
-	"###............#.2.####.........###",
-	"###............D...####.........###",
-	"###............#.l.####.........###",
-	"###............#...####.........###",
-	"###..l....l....#...####..l....l.###",
-	"###............#...####.........###",
-	"################...####.........###",
-	"#############.........#.........###",
-	"#############.ll....ll#.........###",
-	"#############..##D##..#####D#######",
-	"##.............#...#.............##",
-	"#P..l.1..l.....#...#....l.3..l...##",
-	"##.............#...#.............##",
-	"#######D#####.l#####.l#############",
-	"###.........#.........#############",
-	"###.........#..l....l.#############",
-	"###..l....l.####...################",
-	"###.........####.l.#............###",
-	"###.........####...#............###",
-	"###.........####...#..l....l....###",
-	"###.........####...D............###",
-	"###..l....l.####.4.#............###",
-	"###.........####.l.#......T.....###",
-	"###.........####...#............###",
-	"###.........####...#..l....l....###",
-	"################...#............###",
-	"################...################",
-	"###################################",
-	"###################################",
+	"##########################################",
+	"##########################################",
+	"########.............##########...########",
+	"########..l....l.....##########...E#######",
+	"##.....#.l...........##########.l.#......#",
+	"##.....#...####D###############...#......#",
+	"##..l..#...#........##........#...#..l...#",
+	"##.....D...#........##........#...D......#",
+	"##.....#...#........##........#...#......#",
+	"##.....#.l.#..l.....##..l.....#.l.#......#",
+	"##.....#...#........##........#...#......#",
+	"##.....#...#........##........#...#......#",
+	"########...#........##........#...########",
+	"########...###############D####...########",
+	"########.l......................l.########",
+	"########..l..2.l....l....l....l...########",
+	"########..........................########",
+	"########...####################...########",
+	"########...#.........#........#.3.#......#",
+	"########.l.#.........#........#.l.#......#",
+	"########...#.........#........#...#..l...#",
+	"########.1.#..l....l.D..l.....#...D......#",
+	"########...#..T......#........#...#......#",
+	"########...#.........#........#...#......#",
+	"########.l.#.........#........#.l.#......#",
+	"########...##############D#####...#......#",
+	"#######P...##########.............########",
+	"########...##########..l....l.4...########",
+	"########...##########.............########",
+	"##########################################",
+	"##########################################",
 ]
 
-const CAM_FACING := ["E", "S", "W", "N"]
+# cameras are numbered along the way from the elevator to the target
+const CAM_FACING := ["N", "E", "S", "W"]
 
 const HIDING_SPOTS := [
-	{"cell": Vector2i(3, 3), "yaw": 0},
-	{"cell": Vector2i(23, 3), "yaw": 0},
-	{"cell": Vector2i(3, 30), "yaw": 0},
-	{"cell": Vector2i(31, 31), "yaw": 0},
-	{"cell": Vector2i(17, 32), "yaw": 0},
+	{"cell": Vector2i(8, 19), "yaw": 90},
+	{"cell": Vector2i(21, 14), "yaw": 0},
+	{"cell": Vector2i(33, 23), "yaw": 90},
+	{"cell": Vector2i(23, 26), "yaw": 0},
+	{"cell": Vector2i(2, 4), "yaw": 0},
+	{"cell": Vector2i(22, 6), "yaw": 0},
+	{"cell": Vector2i(40, 18), "yaw": 0},
 ]
 
 # furniture and clutter (see scripts/props.gd for the sizes): wardrobe, water_dispenser, mop, water_bucket, trash_bin.
@@ -60,40 +59,43 @@ const HIDING_SPOTS := [
 #   along = optional: slide it along that wall in metres (a cell is 2 m wide; + = east on N/S walls, + = south on E/W walls)
 # tools/check_levels.py makes sure nothing blocks a door, the guard's route, a camera, the start, the target or a hiding box.
 const PROPS := [
-	# accounting
-	{"type": "wardrobe", "cell": Vector2i(3, 8), "wall": "W"},
-	{"type": "trash_bin", "cell": Vector2i(14, 10), "wall": "E"},
-	# break room
-	{"type": "water_dispenser", "cell": Vector2i(23, 9), "wall": "W"},
-	{"type": "trash_bin", "cell": Vector2i(31, 12), "wall": "E"},
-	# HR
-	{"type": "wardrobe", "cell": Vector2i(3, 25), "wall": "W"},
-	{"type": "trash_bin", "cell": Vector2i(11, 28), "wall": "E"},
-	# executive office
-	{"type": "wardrobe", "cell": Vector2i(31, 25), "wall": "E"},
-	{"type": "trash_bin", "cell": Vector2i(20, 23), "wall": "N"},
-	# hallways
-	{"type": "water_dispenser", "cell": Vector2i(18, 10), "wall": "E"},
-	{"type": "water_dispenser", "cell": Vector2i(10, 16), "wall": "N"},
-	{"type": "mop", "cell": Vector2i(4, 18), "wall": "S", "along": 0.35},
-	{"type": "water_bucket", "cell": Vector2i(4, 18), "wall": "S", "along": -0.3},
+	{"type": "wardrobe", "cell": Vector2i(4, 4), "wall": "N"},
+	{"type": "trash_bin", "cell": Vector2i(2, 8), "wall": "W"},
+	{"type": "wardrobe", "cell": Vector2i(18, 6), "wall": "N"},
+	{"type": "trash_bin", "cell": Vector2i(19, 9), "wall": "E"},
+	{"type": "wardrobe", "cell": Vector2i(24, 6), "wall": "N"},
+	{"type": "trash_bin", "cell": Vector2i(29, 9), "wall": "E"},
+	{"type": "wardrobe", "cell": Vector2i(38, 4), "wall": "N"},
+	{"type": "trash_bin", "cell": Vector2i(40, 8), "wall": "E"},
+	{"type": "wardrobe", "cell": Vector2i(40, 20), "wall": "E"},
+	{"type": "trash_bin", "cell": Vector2i(40, 22), "wall": "E"},
+	{"type": "water_dispenser", "cell": Vector2i(27, 18), "wall": "N"},
+	{"type": "trash_bin", "cell": Vector2i(29, 22), "wall": "E"},
+	{"type": "wardrobe", "cell": Vector2i(18, 18), "wall": "N"},
+	{"type": "trash_bin", "cell": Vector2i(12, 23), "wall": "W"},
+	{"type": "water_dispenser", "cell": Vector2i(10, 5), "wall": "E"},
+	{"type": "trash_bin", "cell": Vector2i(23, 14), "wall": "N"},
+	{"type": "water_dispenser", "cell": Vector2i(33, 27), "wall": "E"},
+	{"type": "mop", "cell": Vector2i(27, 28), "wall": "S", "along": 0.35},
+	{"type": "water_bucket", "cell": Vector2i(27, 28), "wall": "S", "along": -0.3},
 ]
 
 const GUARD_WAYPOINTS := [
-	Vector2i(17, 4), Vector2i(8, 7), Vector2i(17, 8), Vector2i(17, 14),
-	Vector2i(27, 17), Vector2i(27, 10), Vector2i(27, 17), Vector2i(20, 17),
-	Vector2i(17, 20), Vector2i(17, 28), Vector2i(26, 26), Vector2i(17, 28),
-	Vector2i(17, 30), Vector2i(7, 17), Vector2i(7, 25), Vector2i(7, 17),
-	Vector2i(4, 17), Vector2i(17, 17),
+	Vector2i(9, 8), Vector2i(9, 15), Vector2i(20, 15), Vector2i(32, 15),
+	Vector2i(32, 4), Vector2i(32, 15), Vector2i(32, 27), Vector2i(23, 27),
+	Vector2i(32, 27), Vector2i(32, 15), Vector2i(9, 15), Vector2i(9, 27),
+	Vector2i(9, 15),
 ]
 
 # locked: false = a plain door anyone can open (no code, not on the Locksmith's computer)
 const DOORS := {
-	Vector2i(15, 7): {"room": "ACCOUNTING", "color": Color(0.75, 0.20, 0.20), "dir": Vector3(-1, 0, 0), "locked": false},
-	Vector2i(27, 15): {"room": "BREAK ROOM", "color": Color(0.20, 0.65, 0.30), "dir": Vector3(0, 0, -1), "locked": true},
-	Vector2i(7, 19): {"room": "HR", "color": Color(0.20, 0.40, 0.85), "dir": Vector3(0, 0, 1), "locked": false},
-	Vector2i(19, 26): {"room": "EXECUTIVE OFFICE", "color": Color(0.50, 0.25, 0.70), "dir": Vector3(1, 0, 0), "locked": true},
-	Vector2i(17, 15): {"room": "SERVER ROOM", "color": Color(0.90, 0.60, 0.10), "dir": Vector3(0, 0, 1), "locked": false},
+	Vector2i(7, 7): {"room": "LEGAL", "color": Color(0.10, 0.65, 0.70), "dir": Vector3(-1, 0, 0), "locked": false},
+	Vector2i(15, 5): {"room": "SALES", "color": Color(0.80, 0.75, 0.20), "dir": Vector3(0, 0, 1), "locked": false},
+	Vector2i(26, 13): {"room": "STOREROOM", "color": Color(0.50, 0.50, 0.55), "dir": Vector3(0, 0, -1), "locked": false},
+	Vector2i(34, 7): {"room": "EXECUTIVE OFFICE", "color": Color(0.50, 0.25, 0.70), "dir": Vector3(1, 0, 0), "locked": true},
+	Vector2i(34, 21): {"room": "SERVER ROOM", "color": Color(0.90, 0.60, 0.10), "dir": Vector3(1, 0, 0), "locked": true},
+	Vector2i(25, 25): {"room": "BREAK ROOM", "color": Color(0.20, 0.65, 0.30), "dir": Vector3(0, 0, -1), "locked": true},
+	Vector2i(21, 21): {"room": "HR", "color": Color(0.20, 0.40, 0.85), "dir": Vector3(-1, 0, 0), "locked": true},
 }
 
 # ======================================================================
@@ -124,11 +126,13 @@ const LABELS := ["Dave's birthday", "the usual", "back-door-ish", "the boss's fa
 		"sticky note under a keyboard", "123 but fancier", "the year of the merger", "what the intern guessed"]
 
 const PEOPLE := {
-	"ACCOUNTING": ["Gary", "Mr. Hargrove", "Dave"],
-	"BREAK ROOM": ["Nadia", "Priya", "Oleg"],
-	"HR": ["Sandra", "Marguerite", "Linda"],
-	"EXECUTIVE OFFICE": ["Priya", "Mo", "Mr. Hargrove"],
-	"SERVER ROOM": ["Pete", "Gary", "Bianca"],
+	"LEGAL": ["Felix", "Bianca", "Linda"],
+	"SALES": ["Dave", "Brenda", "Ingrid"],
+	"STOREROOM": ["Pete", "Kevin", "Dave"],
+	"EXECUTIVE OFFICE": ["Mr. Hargrove", "Ms. Okafor", "Big Tony"],
+	"SERVER ROOM": ["Oleg", "Tamika", "Mo"],
+	"BREAK ROOM": ["Dave", "Sandra", "Kevin"],
+	"HR": ["Brenda", "Gary", "Tamika"],
 }
 
 # Every file is [title, body]. In titles and bodies you can use:

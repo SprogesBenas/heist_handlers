@@ -27,6 +27,7 @@ var HEIST_TIME := 900.0
 
 var wall_mesh := BoxMesh.new()
 var wall_shape := BoxShape3D.new()
+const OfficeStyle := preload("res://scripts/office_style.gd")
 var floor_mat := StandardMaterial3D.new()
 
 var my_role: String = "Runner"
@@ -70,7 +71,7 @@ var blueprint = null
 const ALARM_MAX := 10
 var alarm := 0
 var alarm_label := Label.new()
-const LIGHT_AMBIENT := 0.6
+const LIGHT_AMBIENT := 0.85
 const ROOM_ORIGIN := Vector3(300.0, 0.0, 300.0)   # the Handler's bedroom, far from the building
 const BLACKOUT_TIME := 5.0    # how long the Hacker's Lights Out lasts
 const HOLD_TIME := 3.0        # how long the Hacker can hold a door shut (needs the door's code)
@@ -79,7 +80,7 @@ const RADIO_COOLDOWN := 4.0   # the same guard doesn't repeat the same radio mes
 signal radio_message(text: String, at: float)   # a line on the guard radio (the Hacker's log listens to this)
 signal hack_result(ok: bool)                    # the Hacker typed a door code: right or wrong
 
-const LIGHT_SUN := 0.7
+const LIGHT_SUN := 0.3
 var lights_on := true
 var env: Environment
 var sun: DirectionalLight3D
@@ -122,9 +123,8 @@ func _ready() -> void:
 	my_role = Net.roles.get(multiplayer.get_unique_id(), "Runner")
 	is_runner = my_role == "Runner"
 
-	var wall_mat := StandardMaterial3D.new()
-	wall_mat.albedo_color = Color(0.738, 0.738, 0.738, 1.0)
-	floor_mat.albedo_color = Color(0.25, 0.25, 0.28)
+	var wall_mat := OfficeStyle.wall_material()   # the look of the buildings: scripts/office_style.gd
+	floor_mat = OfficeStyle.floor_material()
 	wall_mesh.size = Vector3(CELL, WALL_HEIGHT, CELL)
 	wall_mesh.material = wall_mat
 	wall_shape.size = wall_mesh.size
@@ -151,7 +151,7 @@ func _ready() -> void:
 			room.right_vp.add_child(feed)
 			if SessionScript.is_active(Net.session):
 				feed.level = SessionScript.feed_quality(Net.session)   # the bodycam the team bought in the shop
-			feed.setup(ghost.get_node("Head/Camera3D"))
+			feed.setup(ghost.camera)
 			if not _other_handlers().is_empty():   # the video call goes under the feed, so the feed gets smaller (but stays the biggest picture)
 				feed.rect.anchor_left = 0.14
 				feed.rect.anchor_right = 0.86
@@ -251,7 +251,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				else:
 					Net.return_to_lobby()
 			else:
-				get_tree().reload_current_scene()
+				Net.goto_scene(get_tree().current_scene.scene_file_path)
 
 # ---------- building ----------
 func _build() -> void:
@@ -974,7 +974,7 @@ func _setup_lighting() -> void:
 	env.background_mode = Environment.BG_COLOR
 	env.background_color = Color.BLACK
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color.WHITE
+	env.ambient_light_color = OfficeStyle.AMBIENT
 	var we := WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
@@ -990,8 +990,7 @@ func set_lights(on: bool) -> void:
 	panel_mat.emission_enabled = on
 
 func _make_ceiling(cols: int, rows: int) -> void:
-	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(0.8, 0.8, 0.82)
+	var mat := OfficeStyle.ceiling_material()
 	var mesh := BoxMesh.new()
 	mesh.size = Vector3(cols * CELL, 0.2, rows * CELL)
 	mesh.material = mat

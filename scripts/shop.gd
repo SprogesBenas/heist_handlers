@@ -53,7 +53,7 @@ func _ready() -> void:
 	box.add_theme_constant_override("separation", 10)
 	center.add_child(box)
 	Net.session_changed.connect(_refresh)
-	Net.server_lost.connect(func(): get_tree().change_scene_to_file(MAIN_MENU))
+	Net.server_lost.connect(func(): Net.goto_scene(MAIN_MENU))
 	box.add_child(_awning())
 	_build_shop(box)
 

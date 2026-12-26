@@ -5,7 +5,7 @@ extends Node3D
 #  - voice chat already works here, because voice.gd lives under the Net autoload and is always running
 #  - two big buttons on pedestals, and ONLY THE HOST can press them (walk up, press E):
 #      blue = assign random roles, red = start the game (it assigns roles by itself if nobody did yet)
-#  - the host also has a small level picker (top-left); everybody has a Leave button (press Esc to free the mouse first)
+#  - the host also has a small level picker (top-left); everybody has a Leave button (also in the Esc menu)
 #  - ROLES: there is no big legend any more. Everybody has a name tag over the head with his role under the name (coloured, ROLE_COLORS),
 #    and a small pill at the top shows YOUR OWN role.
 #  - STYLE CORNER (back-right corner): a full-length mirror (scripts/lobby_mirror.gd, a real reflection of the room and of you) and a
@@ -35,10 +35,18 @@ const MIRROR_H := 2.2
 const WARDROBE_POS := Vector3(6.15, 0.0, -ROOM_D / 2.0 + 0.45)   # the wardrobe against the back wall, right of the mirror (the middle of its base)
 const WARDROBE_STAND := Vector3(5.2, 0.0, -4.2)                  # the spot in front of the corner (E works within WARDROBE_RANGE of it)
 const WARDROBE_RANGE := 2.0          # how close to that spot you must be to press E
+# --- throwing rocks at each other (G). Being hit makes you fall like after hitting a wall in a roll (Player.STUMBLE_TIME) ---
+const ROCK_COOLDOWN := 1.5           # seconds before you can throw the next rock
+const ROCK_SPEED := 18.0             # m/s
+const ROCK_GRAVITY := 5.0            # a little arc
+const ROCK_LIFE := 4.0               # seconds a rock flies at most
+const ROCK_SIZE := 0.12              # radius of the rock (metres)
+const ROCK_HIT_RADIUS := 0.6         # how close to the middle of your body (the head is big) a rock has to pass to hit you
 const ROLE_COLORS := {
 	"Runner": Color(1.0, 0.55, 0.15), "Navigator": Color(0.35, 0.6, 1.0), "Eyes": Color(0.3, 0.9, 0.45),
 	"Locksmith": Color(1.0, 0.85, 0.2), "Hacker": Color(0.8, 0.45, 1.0),
 }
+const UITheme := preload("res://scripts/ui_theme.gd")   # the bright look of the menus
 const SHIRT_PRESETS := [
 	Color(0.9, 0.1, 0.1), Color(1.0, 0.5, 0.05), Color(1.0, 0.85, 0.1), Color(0.2, 0.75, 0.25), Color(0.1, 0.75, 0.75),
 	Color(0.235, 0.015, 0.906), Color(0.55, 0.2, 0.85), Color(1.0, 0.45, 0.7), Color(0.95, 0.95, 0.95), Color(0.5, 0.5, 0.52), Color(0.08, 0.08, 0.1),
@@ -69,6 +77,9 @@ var face_style_label := {}   # "eyes" / "nose" / "mouth" -> [Label, names]
 var face_sliders := {}       # setting name -> HSlider
 var _syncing_face := false
 var _mirror_phone_t := 0.0
+var rocks: Array = []                # the rocks in the air: {"node", "vel", "owner", "life"}
+var rock_ready_at := 0.0             # (seconds, Time.get_ticks_msec() / 1000) when you may throw again
+var rock_label: Label
 
 func _ready() -> void:
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
@@ -252,7 +263,11 @@ func _unhandled_input(event: InputEvent) -> void:
 				_close_wardrobe()
 				get_viewport().set_input_as_handled()
 			return
-		if event.physical_keycode == KEY_E:
+		if event.physical_keycode == KEY_G:
+			_try_throw_rock()
+		elif event.physical_keycode == KEY_E:
+			if my_stance == 3:
+				return   # knocked out: no buttons, no wardrobe (a wardrobe that is already open stays open, see above)
 			if _near_wardrobe() and me.hiding_box == null and not starting:
 				_open_wardrobe()
 			else:
@@ -264,6 +279,7 @@ func _physics_process(delta: float) -> void:
 	if starting or not is_inside_tree() or not is_instance_valid(me) or not me.is_inside_tree():
 		return
 	_update_proxies(delta)
+	_update_rocks(delta)
 	# last safety: whatever happens, nobody leaves the room (or falls through the floor)
 	var half_w := ROOM_W / 2.0 - 0.35
 	var half_d := ROOM_D / 2.0 - 0.35
@@ -298,6 +314,7 @@ func _process(delta: float) -> void:
 		n.rotation.y = lerp_angle(n.rotation.y, a["yaw"], k)
 	_update_my_reflection(delta)
 	_update_prompt()
+	_update_rock_label()
 
 # ---------- the buttons ----------
 # which pedestal is within reach: "start", "roles" or "" (none)
@@ -318,6 +335,8 @@ func _update_prompt() -> void:
 		prompt.text = "Starting..."
 	elif wardrobe_open:
 		prompt.text = ""
+	elif my_stance == 3:
+		prompt.text = "You are knocked out!"
 	elif near == "" and _near_wardrobe() and me.hiding_box == null:
 		prompt.text = "Press E to open the wardrobe"
 	elif near == "":
@@ -454,6 +473,7 @@ func _spawn_remote(id: int) -> void:
 	add_child(root)
 	var rig := CharacterRig.new()
 	root.add_child(rig)
+	rig.wall_fit = true   # his head never goes into a wall
 	if rig.build():
 		rig.set_shirt_color(Net.shirt_of(id))
 		rig.set_face_owner(id)   # his face, and his mouth moves with his voice
@@ -497,6 +517,7 @@ func _spawn_remote(id: int) -> void:
 	proxy.collision_mask = 0
 	proxy.set_meta("avatar_vel", Vector3.ZERO)
 	proxy.set_meta("avatar_pos", Vector3.ZERO)
+	proxy.add_to_group("kickers")   # (walking into a lying body kicks its pieces, see CharacterRig._kick_check)
 	for nm in ["Body", "Head"]:
 		var cs := CollisionShape3D.new()
 		cs.name = nm
@@ -674,6 +695,7 @@ func _near_wardrobe() -> bool:
 # the panel on the right of the screen: tabs for the torso colour and the face. Watch yourself in the mirror while you change things.
 func _build_wardrobe_panel(layer: CanvasLayer) -> void:
 	wardrobe_panel = PanelContainer.new()
+	wardrobe_panel.theme = UITheme.make()
 	wardrobe_panel.visible = false
 	wardrobe_panel.anchor_left = 1.0
 	wardrobe_panel.anchor_right = 1.0
@@ -941,6 +963,7 @@ func _build_hud() -> void:
 	level_label.add_theme_constant_override("outline_size", 6)
 	bar.add_child(level_label)
 	level_pick = OptionButton.new()
+	level_pick.theme = UITheme.make()
 	level_pick.focus_mode = Control.FOCUS_NONE   # so Space / Enter never open it by accident
 	level_pick.add_theme_font_size_override("font_size", 18)
 	for i in Net.LEVEL_FILES.size():
@@ -952,12 +975,23 @@ func _build_hud() -> void:
 
 	var leave := Button.new()
 	leave.text = "Leave"
+	leave.theme = UITheme.make()
 	leave.focus_mode = Control.FOCUS_NONE
 	leave.pressed.connect(_on_leave)
 	bar.add_child(leave)
 
+	if Net.lobby_code != "":   # the short code of a Steam game: click to copy, then send it to your friends
+		var code_btn := Button.new()
+		code_btn.text = "Code: %s  (click to copy)" % Net.lobby_code
+		code_btn.theme = UITheme.make()
+		code_btn.focus_mode = Control.FOCUS_NONE
+		code_btn.pressed.connect(func():
+			DisplayServer.clipboard_set(Net.lobby_code)
+			code_btn.text = "Code: %s  (copied!)" % Net.lobby_code)
+		bar.add_child(code_btn)
+
 	var esc := Label.new()
-	esc.text = "Esc: free the mouse"
+	esc.text = "Esc: menu"
 	esc.add_theme_font_size_override("font_size", 13)
 	esc.add_theme_color_override("font_outline_color", Color.BLACK)
 	esc.add_theme_constant_override("outline_size", 5)
@@ -976,6 +1010,18 @@ func _build_hud() -> void:
 	prompt.offset_top = -110.0
 	prompt.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(prompt)
+
+	rock_label = Label.new()
+	rock_label.add_theme_font_size_override("font_size", 18)
+	rock_label.add_theme_color_override("font_outline_color", Color.BLACK)
+	rock_label.add_theme_constant_override("outline_size", 6)
+	rock_label.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT)
+	rock_label.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	rock_label.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	rock_label.offset_right = -20.0
+	rock_label.offset_bottom = -20.0
+	rock_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(rock_label)
 
 	_build_wardrobe_panel(layer)
 
@@ -1016,8 +1062,110 @@ func _update_tags() -> void:
 # ---------- leaving ----------
 func _on_leave() -> void:
 	Net.leave()
-	get_tree().change_scene_to_file(MAIN_MENU)
+	Net.goto_scene(MAIN_MENU)
 
 func _on_server_lost() -> void:
 	Net.menu_message = "Lost connection to the host."
-	get_tree().change_scene_to_file(MAIN_MENU)
+	Net.goto_scene(MAIN_MENU)
+
+# ---------- throwing rocks (G) ----------
+# Everybody simulates every rock (same start and direction), and every machine decides for ITSELF whether a rock hit its own player:
+# so you can really dodge, and what you see is what hits you. Nothing else is sent except the throw itself.
+func _update_rock_label() -> void:
+	if rock_label == null:
+		return
+	var left := rock_ready_at - Time.get_ticks_msec() / 1000.0
+	rock_label.text = "G: throw a rock" if left <= 0.0 else "Rock ready in %.1f s" % left
+	rock_label.modulate = Color(1, 1, 1, 0.7 if left <= 0.0 else 0.45)
+
+func _try_throw_rock() -> void:
+	if starting or wardrobe_open or my_stance == 3 or my_hidden or me.hiding_box != null or me.input_locked:
+		return   # (knocked out, in the wardrobe, in a box...)
+	var now := Time.get_ticks_msec() / 1000.0
+	if now < rock_ready_at:
+		return   # cooldown
+	rock_ready_at = now + ROCK_COOLDOWN
+	var dir := -me.camera.global_transform.basis.z
+	var origin := me.camera.global_position + dir * 0.5
+	_spawn_rock(multiplayer.get_unique_id(), origin, dir)
+	if Net.is_online():
+		if multiplayer.is_server():
+			for id in ready_peers:
+				_rock_down.rpc_id(id, 1, origin, dir)
+		elif has_roster:
+			_rock_up.rpc_id(1, origin, dir)
+
+@rpc("any_peer", "reliable")
+func _rock_up(origin: Vector3, dir: Vector3) -> void:
+	if not is_inside_tree() or not multiplayer.is_server():
+		return
+	var id := multiplayer.get_remote_sender_id()
+	_spawn_rock(id, origin, dir)
+	for other in ready_peers:
+		if other != id:
+			_rock_down.rpc_id(other, id, origin, dir)
+
+@rpc("authority", "reliable")
+func _rock_down(id: int, origin: Vector3, dir: Vector3) -> void:
+	if is_inside_tree():
+		_spawn_rock(id, origin, dir)
+
+func _spawn_rock(owner_id: int, origin: Vector3, dir: Vector3) -> void:
+	if not is_inside_tree() or dir.length() < 0.01:
+		return
+	var mi := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = ROCK_SIZE
+	sm.height = ROCK_SIZE * 2.0
+	sm.radial_segments = 7
+	sm.rings = 4
+	sm.material = _mat(Color(0.45, 0.43, 0.42))
+	mi.mesh = sm
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(mi)
+	mi.global_position = origin
+	rocks.append({"node": mi, "vel": dir.normalized() * ROCK_SPEED, "owner": owner_id, "life": ROCK_LIFE})
+
+func _update_rocks(delta: float) -> void:
+	var my_id := multiplayer.get_unique_id()
+	var space := get_world_3d().direct_space_state
+	for i in range(rocks.size() - 1, -1, -1):
+		var r: Dictionary = rocks[i]
+		var node: Node3D = r["node"]
+		if not is_instance_valid(node):
+			rocks.remove_at(i)
+			continue
+		r["life"] = float(r["life"]) - delta
+		var vel: Vector3 = r["vel"]
+		vel.y -= ROCK_GRAVITY * delta
+		r["vel"] = vel
+		var from := node.global_position
+		var to := from + vel * delta
+		var dead: bool = float(r["life"]) <= 0.0
+		# did it hit ME? (only my own machine decides that; a rock never hits whoever threw it)
+		if not dead and int(r["owner"]) != my_id and not my_hidden and _rock_passes_me(from, to):
+			me.rock_hit(vel)   # (does nothing if I am already down: the rock is used up and the fall time is not extended)
+			dead = true
+		# walls, furniture and the other players' bodies stop it
+		if not dead and space != null:
+			var q := PhysicsRayQueryParameters3D.create(from, to, 1 | (1 << (AVATAR_LAYER - 1)))
+			var ex: Array[RID] = [me.get_rid()]
+			if remote.has(int(r["owner"])) and is_instance_valid(remote[int(r["owner"])]["proxy"]):
+				ex.append((remote[int(r["owner"])]["proxy"] as CollisionObject3D).get_rid())
+			q.exclude = ex
+			var hit := space.intersect_ray(q)
+			if not hit.is_empty():
+				to = hit["position"]
+				dead = true
+		node.global_position = to
+		if dead:
+			node.queue_free()
+			rocks.remove_at(i)
+
+# does the rock's path this frame pass close enough to the middle of my body (a vertical line, the big head included)?
+func _rock_passes_me(from: Vector3, to: Vector3) -> bool:
+	var g := me.global_position
+	var a := Vector3(g.x, g.y + 0.3, g.z)
+	var b := Vector3(g.x, g.y + 1.5, g.z)
+	var pts := Geometry3D.get_closest_points_between_segments(from, to, a, b)
+	return pts[0].distance_to(pts[1]) <= ROCK_HIT_RADIUS + ROCK_SIZE

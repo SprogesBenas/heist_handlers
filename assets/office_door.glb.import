@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://bgisust73b5xc"
-path="res://.godot/imported/office_door.glb-24001982104088a8bd464d8fbe62fdee.scn"
+uid="uid://d4jjf6whkop73"
+path="res://.godot/imported/office_door.glb-572debeb6d68e7364d7291818791113d.scn"
 
 [deps]
 
-source_file="res://assets/office_door.glb"
-dest_files=["res://.godot/imported/office_door.glb-24001982104088a8bd464d8fbe62fdee.scn"]
+source_file="res://assets2/office_door.glb"
+dest_files=["res://.godot/imported/office_door.glb-572debeb6d68e7364d7291818791113d.scn"]
 
 [params]
 

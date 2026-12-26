@@ -36,28 +36,15 @@ var _voices := {}    # peer_id -> {"player": AudioStreamPlayer, "pb": AudioStrea
 var _heard := {}     # peer_id -> {"t": msec of the last packet, "lvl": how loud (0..1)}: who is talking (the video call shows it)
 
 var _btn: Button
-var _ui: Control
-var _in_opt: OptionButton
-var _out_opt: OptionButton
-var _vol_slider: HSlider
-var _vol_label: Label
-var _players_box: VBoxContainer
-var _level_bar: ProgressBar
-var _prev_mouse := Input.MOUSE_MODE_VISIBLE
 
 func _ready() -> void:
 	multiplayer.peer_disconnected.connect(_on_peer_gone)
 	_load_settings()
-	_build_top_buttons()
-	_build_settings_panel()
+	_build_test_button()
 
 func _process(_delta: float) -> void:
 	if not _mic_hooked:
 		_try_hook_mic()
-	if _ui.visible:
-		var mic := get_node_or_null("/root/Mic")
-		var db: float = mic.level_db if mic else -80.0
-		_level_bar.value = clampf((db + 60.0) / 60.0, 0.0, 1.0) * 100.0
 
 # how loud somebody is talking right now, 0..1 (0 = silent). For yourself it is your own microphone.
 func talk_level(peer_id: int) -> float:
@@ -194,29 +181,22 @@ func _peer_db(peer_id: int) -> float:
 	var mult := voice_volume * float(player_volumes.get(str(Net.players.get(peer_id, "")), 1.0))
 	return -80.0 if mult <= 0.001 else linear_to_db(mult)
 
-# ---------- top buttons: TEMP mute test + audio settings ----------
-func _build_top_buttons() -> void:
+# ---------- TEMP mute test button (only when SHOW_TEST_BUTTON is true) ----------
+func _build_test_button() -> void:
+	if not SHOW_TEST_BUTTON:
+		return
 	var layer := CanvasLayer.new()
 	layer.layer = 100
 	add_child(layer)
-	var row := HBoxContainer.new()
-	row.set_anchors_preset(Control.PRESET_CENTER_TOP)
-	row.grow_horizontal = Control.GROW_DIRECTION_BOTH
-	row.offset_top = 6.0
-	layer.add_child(row)
-	if SHOW_TEST_BUTTON:
-		_btn = Button.new()
-		_btn.focus_mode = Control.FOCUS_NONE   # so Space / Enter in the game never "press" it
-		_btn.custom_minimum_size = Vector2(250, 32)
-		_btn.pressed.connect(func(): set_muted(not muted))
-		row.add_child(_btn)
-		_update_button()
-	var audio_btn := Button.new()
-	audio_btn.text = "Audio settings"
-	audio_btn.focus_mode = Control.FOCUS_NONE
-	audio_btn.custom_minimum_size = Vector2(170, 32)
-	audio_btn.pressed.connect(_toggle_panel)
-	row.add_child(audio_btn)
+	_btn = Button.new()
+	_btn.set_anchors_preset(Control.PRESET_CENTER_TOP)
+	_btn.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_btn.offset_top = 6.0
+	_btn.focus_mode = Control.FOCUS_NONE   # so Space / Enter in the game never "press" it
+	_btn.custom_minimum_size = Vector2(250, 32)
+	_btn.pressed.connect(func(): set_muted(not muted))
+	layer.add_child(_btn)
+	_update_button()
 
 func _update_button() -> void:
 	if _btn == null:
@@ -224,167 +204,36 @@ func _update_button() -> void:
 	_btn.text = "TEST: MIC MUTED (M)" if muted else "TEST: mic on (M) - click to mute"
 	_btn.modulate = Color(1.0, 0.45, 0.45) if muted else Color.WHITE
 
-# ---------- audio settings panel ----------
-func _build_settings_panel() -> void:
-	var layer := CanvasLayer.new()
-	layer.layer = 101
-	add_child(layer)
-	_ui = Control.new()
-	_ui.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_ui.visible = false
-	layer.add_child(_ui)
+# ---------- audio settings: the screen for them is in the Esc menu (pause_menu.gd), these are the functions it uses ----------
+func get_input_devices() -> PackedStringArray:
+	return AudioServer.get_input_device_list()
 
-	var dim := ColorRect.new()   # swallows clicks so the game behind doesn't react
-	dim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	dim.color = Color(0, 0, 0, 0.55)
-	dim.mouse_filter = Control.MOUSE_FILTER_STOP
-	_ui.add_child(dim)
+func get_output_devices() -> PackedStringArray:
+	return AudioServer.get_output_device_list()
 
-	var center := CenterContainer.new()
-	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_ui.add_child(center)
-
-	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(460, 0)
-	center.add_child(panel)
-	var margin := MarginContainer.new()
-	for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"]:
-		margin.add_theme_constant_override(side, 18)
-	panel.add_child(margin)
-	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 10)
-	margin.add_child(box)
-
-	var title := Label.new()
-	title.text = "Audio settings"
-	title.add_theme_font_size_override("font_size", 22)
-	box.add_child(title)
-
-	var in_lbl := Label.new()
-	in_lbl.text = "Microphone"
-	box.add_child(in_lbl)
-	_in_opt = OptionButton.new()
-	_in_opt.focus_mode = Control.FOCUS_NONE
-	_in_opt.item_selected.connect(_on_input_selected)
-	box.add_child(_in_opt)
-	_level_bar = ProgressBar.new()
-	_level_bar.show_percentage = false
-	_level_bar.min_value = 0.0
-	_level_bar.max_value = 100.0
-	_level_bar.custom_minimum_size = Vector2(0, 14)
-	box.add_child(_level_bar)
-
-	var out_lbl := Label.new()
-	out_lbl.text = "Output device (speakers / headphones)"
-	box.add_child(out_lbl)
-	_out_opt = OptionButton.new()
-	_out_opt.focus_mode = Control.FOCUS_NONE
-	_out_opt.item_selected.connect(_on_output_selected)
-	box.add_child(_out_opt)
-
-	_vol_label = Label.new()
-	box.add_child(_vol_label)
-	_vol_slider = HSlider.new()
-	_vol_slider.focus_mode = Control.FOCUS_NONE
-	_vol_slider.min_value = 0.0
-	_vol_slider.max_value = 2.0
-	_vol_slider.step = 0.05
-	_vol_slider.value = voice_volume
-	_vol_slider.value_changed.connect(_on_volume_changed)
-	box.add_child(_vol_slider)
-	_update_volume_label()
-
-	box.add_child(HSeparator.new())
-	var each_lbl := Label.new()
-	each_lbl.text = "Each player's volume (only changes what YOU hear)"
-	box.add_child(each_lbl)
-	_players_box = VBoxContainer.new()
-	_players_box.add_theme_constant_override("separation", 6)
-	box.add_child(_players_box)
-
-	var close := Button.new()
-	close.text = "Close"
-	close.focus_mode = Control.FOCUS_NONE
-	close.pressed.connect(_toggle_panel)
-	box.add_child(close)
-
-func _toggle_panel() -> void:
-	if _ui.visible:
-		_ui.visible = false
-		Input.mouse_mode = _prev_mouse
-	else:
-		_refresh_devices()
-		_refresh_players()
-		_prev_mouse = Input.mouse_mode
-		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-		_ui.visible = true
-
-# one slider per other player, so a very loud (or very quiet) microphone can be balanced
-func _refresh_players() -> void:
-	for c in _players_box.get_children():
-		c.queue_free()
-	var me := multiplayer.get_unique_id()
-	var any := false
-	for id in Net.players:
-		if id == me:
-			continue
-		any = true
-		var pname := str(Net.players[id])
-		var role := str(Net.roles.get(id, ""))
-		var title := pname if role == "" else "%s (%s)" % [pname, role]
-		var lbl := Label.new()
-		_players_box.add_child(lbl)
-		var sl := HSlider.new()
-		sl.focus_mode = Control.FOCUS_NONE
-		sl.min_value = 0.0
-		sl.max_value = 2.0
-		sl.step = 0.05
-		sl.value = float(player_volumes.get(pname, 1.0))
-		_players_box.add_child(sl)
-		lbl.text = "%s: %d%%" % [title, int(round(sl.value * 100.0))]
-		sl.value_changed.connect(_on_player_volume.bind(id, pname, title, lbl))
-		sl.drag_ended.connect(func(_changed: bool): _save_settings())
-	if not any:
-		var none := Label.new()
-		none.text = "No other players are connected."
-		_players_box.add_child(none)
-
-func _on_player_volume(value: float, id: int, pname: String, title: String, lbl: Label) -> void:
-	player_volumes[pname] = value
-	lbl.text = "%s: %d%%" % [title, int(round(value * 100.0))]
-	if _voices.has(id):
-		(_voices[id]["player"] as AudioStreamPlayer).volume_db = _peer_db(id)
-
-func _refresh_devices() -> void:
-	_fill_options(_in_opt, AudioServer.get_input_device_list(), AudioServer.input_device)
-	_fill_options(_out_opt, AudioServer.get_output_device_list(), AudioServer.output_device)
-
-func _fill_options(opt: OptionButton, devices: PackedStringArray, current: String) -> void:
-	opt.clear()
-	for i in devices.size():
-		opt.add_item(devices[i])
-		if devices[i] == current:
-			opt.select(i)
-
-func _on_input_selected(index: int) -> void:
-	AudioServer.input_device = _in_opt.get_item_text(index)
+func set_input_device(device: String) -> void:
+	AudioServer.input_device = device
 	_save_settings()
 
-func _on_output_selected(index: int) -> void:
-	AudioServer.output_device = _out_opt.get_item_text(index)
+func set_output_device(device: String) -> void:
+	AudioServer.output_device = device
 	_save_settings()
 
-func _on_volume_changed(value: float) -> void:
-	voice_volume = value
-	_update_volume_label()
+# how loud everybody sounds to you (0 - 2)
+func set_voice_volume(value: float) -> void:
+	voice_volume = clampf(value, 0.0, 2.0)
 	for id in _voices:
 		(_voices[id]["player"] as AudioStreamPlayer).volume_db = _peer_db(id)
 	_save_settings()
 
-func _update_volume_label() -> void:
-	_vol_label.text = "Other players' voice volume: %d%%" % int(round(voice_volume * 100.0))
+# your own mix for one person (0 - 2); id is his peer id, pname his name (the setting is saved by name)
+func set_player_volume(id: int, pname: String, value: float) -> void:
+	player_volumes[pname] = value
+	if _voices.has(id):
+		(_voices[id]["player"] as AudioStreamPlayer).volume_db = _peer_db(id)
+
+func save_audio_settings() -> void:
+	_save_settings()
 
 # ---------- keys ----------
 func _input(event: InputEvent) -> void:

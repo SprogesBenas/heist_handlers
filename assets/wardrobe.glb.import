@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://oapkmyb8wny5"
-path="res://.godot/imported/wardrobe.glb-d1261888086ad96b35a119610f24e1b5.scn"
+uid="uid://dpuvjur16oa1r"
+path="res://.godot/imported/wardrobe.glb-26e244b82dd53bd6ea267ca8179bdeee.scn"
 
 [deps]
 
-source_file="res://assets/wardrobe.glb"
-dest_files=["res://.godot/imported/wardrobe.glb-d1261888086ad96b35a119610f24e1b5.scn"]
+source_file="res://assets2/wardrobe.glb"
+dest_files=["res://.godot/imported/wardrobe.glb-26e244b82dd53bd6ea267ca8179bdeee.scn"]
 
 [params]
 
