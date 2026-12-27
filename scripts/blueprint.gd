@@ -7,6 +7,7 @@ var goal := Vector2i(-1, -1)
 var cols := 0
 var rows := 0
 var pipes: Array = []
+var seed_value := 0
 var cams: Dictionary = {}      # camera number -> cell
 var cam_facing: Array = []     # "N" / "E" / "S" / "W" for camera 1, 2, 3...
 
@@ -22,14 +23,74 @@ var eraser_on := false         # the Eraser button (the right mouse button alway
 var action := ""               # "draw" or "erase" while a mouse button is held
 var hover := Vector2(-100, -100)
 
-func setup(m: Array, rotation_steps: int, mirrored: bool, goal_cell: Vector2i) -> void:
+func setup(m: Array, rotation_steps: int, mirrored: bool, goal_cell: Vector2i, pipe_seed: int) -> void:
 	map = m
 	rot = rotation_steps
 	mirror = mirrored
 	goal = goal_cell
 	rows = map.size()
 	cols = (map[0] as String).length()
+	seed_value = pipe_seed
 	_make_pipes()
+	Net.desk_data.connect(_on_desk_data)
+
+# the plan is shared: what one Handler draws or turns, the others find on the computer too
+func _share() -> void:
+	Net.send_desk_data("plan", [rot, mirror, strokes])
+
+func _on_desk_data(kind: String, data: Variant) -> void:
+	if kind != "plan" or not (data is Array) or data.size() != 3:
+		return
+	rot = data[0]
+	mirror = data[1]
+	strokes = data[2]
+	queue_redraw()
+
+# where the plan sits on the screen: [origin, pixels per cell]
+func _layout() -> Array:
+	var fw := float(rows if rot % 2 == 1 else cols)
+	var fh := float(cols if rot % 2 == 1 else rows)
+	var avail := Vector2(size.x - 60.0, size.y - 90.0)
+	var s := minf(avail.x / fw, avail.y / fh)
+	return [Vector2(30.0, 60.0) + (avail - Vector2(fw, fh) * s) / 2.0, s]
+
+# the other way round from _tf: from the turned picture back to map cells
+func _untf(p: Vector2) -> Vector2:
+	var w := float(rows if rot % 2 == 1 else cols)
+	var h := float(cols if rot % 2 == 1 else rows)
+	for i in rot:
+		p = Vector2(p.y, w - p.x)
+		var t := w
+		w = h
+		h = t
+	if mirror:
+		p.x = float(cols) - p.x
+	return p
+
+# turn the plan a quarter, or flip it: the drawings stay on the same spots of the building
+func change_view(turn: bool) -> void:
+	var before := _layout()
+	var cells: Array = []
+	for st in strokes:
+		var list := PackedVector2Array()
+		for q in (st["points"] as PackedVector2Array):
+			list.append(_untf((q - (before[0] as Vector2)) / float(before[1])))
+		cells.append(list)
+	if turn:
+		rot = (rot + 1) % 4
+	else:
+		# flip what you SEE left to right (after a quarter turn that is the other axis of the map)
+		mirror = not mirror
+		if rot % 2 == 1:
+			rot = (rot + 2) % 4
+	var after := _layout()
+	for i in strokes.size():
+		var list := PackedVector2Array()
+		for c in (cells[i] as PackedVector2Array):
+			list.append((after[0] as Vector2) + _tf(c) * float(after[1]))
+		strokes[i]["points"] = list
+	queue_redraw()
+	_share()
 
 # the Navigator sees where the numbered cameras are (and which way each one looks)
 func set_cameras(cells: Dictionary, facing: Array) -> void:
@@ -50,26 +111,28 @@ func _is_door(c: int, r: int) -> bool:
 	return (map[r] as String)[c] == "D"
 
 func _make_pipes() -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = seed_value
 	var count := 0
 	var tries := 0
 	while count < 7 and tries < 200:
 		tries += 1
-		var c := randi_range(1, cols - 2)
-		var r := randi_range(1, rows - 2)
+		var c := rng.randi_range(1, cols - 2)
+		var r := rng.randi_range(1, rows - 2)
 		if _is_wall(c, r) or _is_door(c, r):
 			continue
-		var horizontal := randi() % 2 == 0
+		var horizontal := rng.randi() % 2 == 0
 		var d := Vector2i(1, 0) if horizontal else Vector2i(0, 1)
 		var len := 0
 		var cc := c
 		var rr := r
-		while len < randi_range(3, 9) and not _is_wall(cc + d.x, rr + d.y) and not _is_door(cc + d.x, rr + d.y):
+		while len < rng.randi_range(3, 9) and not _is_wall(cc + d.x, rr + d.y) and not _is_door(cc + d.x, rr + d.y):
 			cc += d.x
 			rr += d.y
 			len += 1
 		if len < 3:
 			continue
-		var off := 0.2 if randi() % 2 == 0 else 0.8
+		var off := 0.2 if rng.randi() % 2 == 0 else 0.8
 		var a := Vector2(c + 0.5, r + off) if horizontal else Vector2(c + off, r + 0.5)
 		var b := Vector2(cc + 0.5, rr + off) if horizontal else Vector2(cc + off, rr + 0.5)
 		pipes.append([a, b])
@@ -176,6 +239,10 @@ func _tool_rects() -> Dictionary:
 	r["undo"] = Rect2(x, 12.0, 76.0, 34.0)
 	x += 84.0
 	r["clear"] = Rect2(x, 12.0, 76.0, 34.0)
+	x += 90.0
+	r["rotate"] = Rect2(x, 12.0, 90.0, 34.0)
+	x += 98.0
+	r["flip"] = Rect2(x, 12.0, 76.0, 34.0)
 	return r
 
 func _gui_input(event: InputEvent) -> void:
@@ -192,6 +259,8 @@ func _gui_input(event: InputEvent) -> void:
 				action = "draw"
 				strokes.append({"color": PALETTE[pen_color], "width": WIDTHS[pen_width], "points": PackedVector2Array([pos])})
 		else:
+			if action != "":
+				_share()
 			action = ""
 		accept_event()
 	elif event is InputEventMouseMotion:
@@ -200,6 +269,7 @@ func _gui_input(event: InputEvent) -> void:
 		var right: bool = (event.button_mask & MOUSE_BUTTON_MASK_RIGHT) != 0
 		if action != "" and not left and not right:
 			action = ""   # the button was let go outside the monitor
+			_share()
 		if action == "erase":
 			_erase_at(event.position)
 		elif action == "draw" and not strokes.is_empty() and event.position.y >= BAR_H:
@@ -226,10 +296,16 @@ func _click_tool(pos: Vector2) -> void:
 		undo()
 	elif rects["clear"].has_point(pos):
 		strokes.clear()
+		_share()
+	elif rects["rotate"].has_point(pos):
+		change_view(true)
+	elif rects["flip"].has_point(pos):
+		change_view(false)
 
 func undo() -> void:
 	if not strokes.is_empty():
 		strokes.pop_back()
+		_share()
 
 # removes every line that passes near the point
 func _erase_at(p: Vector2) -> void:
@@ -270,8 +346,10 @@ func _draw_notes() -> void:
 	_draw_button(rects["size"], "Pen: " + ("thin" if pen_width == 0 else "thick"), false)
 	_draw_button(rects["undo"], "Undo", false)
 	_draw_button(rects["clear"], "Clear", false)
-	var hint_x: float = rects["clear"].end.x + 24.0
-	draw_string(font, Vector2(hint_x, 36.0), "Left mouse: draw    Right mouse: erase    Ctrl+%s: undo" % Keys.label("undo"), HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.75, 0.85, 1.0, 0.8))
+	_draw_button(rects["rotate"], "Rotate", false)
+	_draw_button(rects["flip"], "Flip", false)
+	var hint_x: float = rects["flip"].end.x + 16.0
+	draw_string(font, Vector2(hint_x, 36.0), "Left mouse: draw    Right mouse: erase    Ctrl+%s: undo" % Keys.label("undo"), HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(0.75, 0.85, 1.0, 0.8))
 	# the pen / eraser outline under the mouse
 	if hover.y >= BAR_H:
 		if eraser_on or action == "erase":

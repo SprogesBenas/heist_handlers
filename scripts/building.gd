@@ -8,7 +8,6 @@ const PropsScript := preload("res://scripts/props.gd")
 const ScalingScript := preload("res://scripts/heist_scaling.gd")
 const SessionScript := preload("res://scripts/session.gd")
 const ElevatorScript := preload("res://scripts/elevator.gd")
-const VideoCallScript := preload("res://scripts/video_call.gd")
 # Preparation time: the Runner starts inside the elevator with the doors closed, the Handlers study their maps, cameras and documents.
 # Nothing moves (clock, guards, events) until the doors open. A level can set its own  const PREP_TIME := 45.0
 const PREP_TIME := 30.0
@@ -72,7 +71,7 @@ const ALARM_MAX := 10
 var alarm := 0
 var alarm_label := Label.new()
 const LIGHT_AMBIENT := 0.85
-const ROOM_ORIGIN := Vector3(300.0, 0.0, 300.0)   # the Handler's bedroom, far from the building
+const ROOM_ORIGIN := Vector3(300.0, 0.0, 300.0)   # the Handlers' room, far from the building
 const BLACKOUT_TIME := 5.0    # how long the Hacker's Lights Out lasts
 const HOLD_TIME := 3.0        # how long the Hacker can hold a door shut (needs the door's code)
 const RADIO_COOLDOWN := 4.0   # the same guard doesn't repeat the same radio message more often than this (seconds)
@@ -119,7 +118,7 @@ func _ready() -> void:
 		heist_rng.seed = Net.heist_seed + 1313
 	player_count = maxi(Net.roles.size(), 1)
 	prep_left = float(level.get("PREP_TIME", PREP_TIME))
-	has_eyes = Net.roles.values().has("Eyes")
+	has_eyes = Net.roles.values().has(Net.HANDLER)   # (every Handler can sit at the Eyes computer)
 	my_role = Net.roles.get(multiplayer.get_unique_id(), "Runner")
 	is_runner = my_role == "Runner"
 
@@ -136,52 +135,42 @@ func _ready() -> void:
 		room = preload("res://scripts/handler_room.gd").new()
 		room.position = ROOM_ORIGIN
 		add_child(room)
-		room.setup(my_role)
+		room.setup()
 
 	if is_runner:
 		var mic_hud := preload("res://scripts/mic_hud.gd").new()
 		add_child(mic_hud)
 	
 	if not is_runner and ghost != null:
-		if my_role == "Hacker":
-			room.show_no_signal()
-		else:
-			# the right monitor: the Runner's grainy feed
-			var feed := preload("res://scripts/feed_view.gd").new()
-			room.right_vp.add_child(feed)
-			if SessionScript.is_active(Net.session):
-				feed.level = SessionScript.feed_quality(Net.session)   # the bodycam the team bought in the shop
-			feed.setup(ghost.camera)
-			if not _other_handlers().is_empty():   # the video call goes under the feed, so the feed gets smaller (but stays the biggest picture)
-				feed.rect.anchor_left = 0.14
-				feed.rect.anchor_right = 0.86
-				feed.rect.anchor_top = 0.0
-				feed.rect.anchor_bottom = 0.72
-				feed.rect.offset_left = 0.0
-				feed.rect.offset_right = 0.0
-				feed.rect.offset_top = 0.0
-				feed.rect.offset_bottom = 0.0
-		_add_video_call()
-	
-	if my_role == "Hacker":
+		# the Runner's grainy feed: one picture, shown on the second monitor of the desks
+		var feed := preload("res://scripts/feed_view.gd").new()
+		room.right_vp.add_child(feed)
+		if SessionScript.is_active(Net.session):
+			feed.level = SessionScript.feed_quality(Net.session)   # the bodycam the team bought in the shop
+		feed.setup(ghost.camera)
+
+	if not is_runner:
 		var rooms_list: Array = []
 		for id in door_rooms:
 			if door_locked.get(id, true):   # only the doors that have a keypad
 				rooms_list.append({"id": id, "name": door_rooms[id]})
 		var hv := preload("res://scripts/hacker_view.gd").new()
-		room.left_vp.add_child(hv)
+		room.desk_vp["Hacker"].add_child(hv)
 		hv.setup(self, rooms_list)
 		hacker_view = hv
+		room.add_view("Hacker", hv)
 
-	if my_role == "Navigator":
 		var bp_layer := CanvasLayer.new()
-		room.left_vp.add_child(bp_layer)
+		room.desk_vp["Navigator"].add_child(bp_layer)
 		blueprint = preload("res://scripts/blueprint.gd").new()
 		bp_layer.add_child(blueprint)
 		blueprint.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-		blueprint.setup(MAP, randi() % 4, randi() % 2 == 0, _find_cell("T"))
-		blueprint.set_cameras(cam_cells, CAM_FACING)   # the Navigator sees where the numbered cameras are
-	
+		var plan_rng := RandomNumberGenerator.new()   # the same turn and mirroring on every Handler's machine
+		plan_rng.seed = Net.heist_seed + 71
+		blueprint.setup(MAP, plan_rng.randi() % 4, plan_rng.randi() % 2 == 0, _find_cell("T"), plan_rng.randi())
+		blueprint.set_cameras(cam_cells, CAM_FACING)   # where the numbered cameras are
+		room.add_view("Navigator", bp_layer)
+
 	_spawn_guard()
 	_setup_locks()
 	cam_system = preload("res://scripts/cam_system.gd").new()
@@ -190,10 +179,11 @@ func _ready() -> void:
 	traps = preload("res://scripts/traps.gd").new()   # lasers and tripwires, only visible to Eyes in infrared
 	add_child(traps)
 	traps.setup(self, int(level.get("TRAPS", -1)))
-	if my_role == "Eyes":
+	if not is_runner:
 		var eyes := preload("res://scripts/eyes_view.gd").new()
-		room.left_vp.add_child(eyes)
+		room.desk_vp["Eyes"].add_child(eyes)
 		eyes.setup(cam_system)
+		room.add_view("Eyes", eyes)
 	Net.guard_state.connect(_on_guard_state)
 	if is_runner:
 		Mic.loud_started.connect(_on_loud)
@@ -687,6 +677,8 @@ func _build_hud() -> void:
 	_update_alarm()
 
 func _update_objective() -> void:
+	if room != null:   # out of the way while a Handler is using a screen
+		objective_label.visible = not won and (room.mode == room.Mode.SEATED or room.mode == room.Mode.WALK)
 	if prepping:
 		var secs := ceili(maxf(prep_left, 0.0))
 		if is_runner:
@@ -695,13 +687,7 @@ func _update_objective() -> void:
 			objective_label.text = "Doors open in %d s. Study your screens and make a plan!\nYou are the %s." % [secs, my_role]
 		return
 	if not is_runner:
-		match my_role:
-			"Eyes":
-				objective_label.text = "You are the Eyes. Watch the cameras."
-			"Hacker":
-				objective_label.text = "You are the Hacker. You can't see anything: trust your team."
-			_:
-				objective_label.text = "You are the %s.\nYou are watching the Runner's view." % my_role
+		objective_label.text = "You are a Handler. Use whichever computer your Runner needs."
 	elif has_target or has_decoy:
 		objective_label.text = "Got it! Get back to the green tile."
 	else:
@@ -755,24 +741,6 @@ func _on_escape_entered(body: Node3D) -> void:
 func _on_remote_door(id: int, open: bool, side: float) -> void:
 	if doors.has(id):
 		doors[id].set_state(open, side)
-
-# the other Handlers (everybody but you and the Runner)
-func _other_handlers() -> Array:
-	var out: Array = []
-	for id in Net.roles:
-		if Net.roles[id] != "Runner" and id != multiplayer.get_unique_id():
-			out.append(id)
-	out.sort()
-	return out
-
-# the video call: the other Handlers sitting at their desks, under the Runner feed (on the right monitor)
-func _add_video_call() -> void:
-	var others := _other_handlers()
-	if others.is_empty() or room == null:
-		return
-	var call = VideoCallScript.new()
-	room.right_vp.add_child(call)
-	call.setup(others, room)
 
 # a picture of somebody's phone screen arrived: if it is the Runner's, his copy shows it
 func _on_phone_frame(id: int, bytes: PackedByteArray) -> void:
@@ -1015,7 +983,7 @@ func alarm_fraction() -> float:
 	return float(alarm) / ALARM_MAX 
 
 func _setup_locks() -> void:
-	has_locksmith = Net.roles.values().has("Locksmith")
+	has_locksmith = Net.roles.values().has(Net.HANDLER)   # (the notebook is only for a Runner playing completely alone)
 	locksmith = preload("res://scripts/locksmith_data.gd").new()
 	var coded_rooms := {}   # only the doors that really have a code
 	for id in door_rooms:
@@ -1054,10 +1022,11 @@ func _setup_locks() -> void:
 		lock_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		lock_hint.modulate.a = 0.0
 		hint_layer.add_child(lock_hint)
-	if my_role == "Locksmith":
+	if not is_runner:
 		var view := preload("res://scripts/locksmith_view.gd").new()
-		room.left_vp.add_child(view)
+		room.desk_vp["Locksmith"].add_child(view)
 		view.setup(locksmith)
+		room.add_view("Locksmith", view)
 
 # The Runner's notebook (when nobody plays the Locksmith): the door codes with half of every number smudged. It opens with N at any time,
 # and also shows at the keypad as before.

@@ -11,6 +11,7 @@ var search := LineEdit.new()
 var token := 0
 
 func setup(d) -> void:
+	Net.desk_data.connect(_on_desk_data)
 	data = d
 	layer = 0
 
@@ -58,6 +59,7 @@ func setup(d) -> void:
 		row.add_child(head)
 		var note := LineEdit.new()
 		note.placeholder_text = "code so far, e.g. 4 _ _ 8   worn keys: ..."
+		_share_note(note)
 		note.add_theme_font_size_override("font_size", 18)
 		note.custom_minimum_size = Vector2(390, 0)
 		row.add_child(note)
@@ -199,3 +201,15 @@ func _open_doc(doc: Dictionary) -> void:
 	reader_body.text = doc["body"]
 	doc["read"] = true
 	_rebuild_list()
+
+# ---------- the notes under the doors are shared: the computer is used by whoever sits down ----------
+var _notes: Array = []   # the note fields, in door order (the same on every machine)
+
+func _share_note(field: LineEdit) -> void:
+	var index := _notes.size()
+	_notes.append(field)
+	field.text_changed.connect(func(text: String): Net.send_desk_data("note", [index, text]))
+
+func _on_desk_data(kind: String, data: Variant) -> void:
+	if kind == "note" and data is Array and data.size() == 2 and int(data[0]) >= 0 and int(data[0]) < _notes.size():
+		(_notes[int(data[0])] as LineEdit).text = str(data[1])

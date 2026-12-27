@@ -4,7 +4,7 @@ const SessionScript := preload("res://scripts/session.gd")
 const FaceScript := preload("res://scripts/face.gd")
 const PORT := 7777
 const MAX_PLAYERS := 5
-const ROLE_ORDER := ["Navigator", "Eyes", "Locksmith", "Hacker"]
+const HANDLER := "Handler"   # everybody who is not the Runner: they share one room and may use any of its computers
 # every level file, in the order the host sees them in the lobby (add new levels here)
 const LEVEL_FILES := [
 	"res://levels/level_01.gd", "res://levels/level_02.gd", "res://levels/level_03.gd",
@@ -26,7 +26,8 @@ signal guard_state(id: int, pos: Vector3, yaw: float, state: int)
 signal shirts_changed
 signal faces_changed   # somebody's face (eyes, nose, mouth) changed: every character rebuilds it (character_rig.gd)
 signal talk_level(id: int, level: float)   # how loud somebody is talking (0..1), only for the video call picture: no audio is sent
-signal handler_pose(id: int, pos: Vector3, yaw: float, pitch: float, mode: int, crouch: bool)   # where a Handler is in his room (video call)
+signal handler_pose(id: int, pos: Vector3, yaw: float, pitch: float, mode: int, crouch: bool, desk: int)   # where a Handler is in the shared room
+signal desk_data(kind: String, data: Variant)   # what was done on one of the shared computers (drawings, charged buttons)
 signal phone_frame(id: int, bytes: PackedByteArray)   # a picture of somebody's phone screen (a small JPEG), see phone.gd
 signal session_changed   # phase 11: the money / gear / heist number changed
 
@@ -326,7 +327,7 @@ func assign_roles() -> void:
 		if i == 0:
 			new_roles[ids[i]] = "Runner"
 		else:
-			new_roles[ids[i]] = ROLE_ORDER[i - 1]
+			new_roles[ids[i]] = HANDLER
 	_sync_roles.rpc(new_roles)
 
 func level_name(i: int) -> String:
@@ -364,10 +365,17 @@ func goto_shop() -> void:
 
 # the roles of the people in the next heist (the same function is used by the shop screen to show them)
 func next_roles() -> Dictionary:
-	var names: Array = ["Runner"]
-	for i in mini(players.size() - 1, ROLE_ORDER.size()):
-		names.append(ROLE_ORDER[i])
-	return SessionScript.rotated_roles(roles, players.keys(), names)
+	# the Runner's job moves on to the next player
+	var ids: Array = players.keys()
+	ids.sort()
+	var runner := -1
+	for i in ids.size():
+		if roles.get(ids[i], "") == "Runner":
+			runner = i
+	var out := {}
+	for i in ids.size():
+		out[ids[i]] = "Runner" if i == (runner + 1) % ids.size() else HANDLER
+	return out
 
 # The team leaves the shop: the next heist is a little harder, the roles move one step on, and everybody goes back to the waiting room
 # (the host picks the level there and starts the heist). The money and the items the team bought stay.
@@ -389,9 +397,18 @@ func send_talk(level: float) -> void:
 	if is_online():
 		_talk.rpc(level)
 
-func send_handler_pose(pos: Vector3, yaw: float, pitch: float, mode: int, crouch: bool) -> void:
+func send_handler_pose(pos: Vector3, yaw: float, pitch: float, mode: int, crouch: bool, desk: int) -> void:
 	if is_online():
-		_handler_pose.rpc(pos, yaw, pitch, mode, crouch)
+		_handler_pose.rpc(pos, yaw, pitch, mode, crouch, desk)
+
+func send_desk_data(kind: String, data: Variant) -> void:
+	if is_online():
+		_desk_data.rpc(kind, data)
+
+@rpc("any_peer", "reliable")
+func _desk_data(kind: String, data: Variant) -> void:
+	if roles.get(multiplayer.get_remote_sender_id(), "Runner") != "Runner":
+		desk_data.emit(kind, data)
 
 func send_phone_frame(bytes: PackedByteArray) -> void:
 	if is_online():
@@ -531,10 +548,10 @@ func _talk(level: float) -> void:
 	talk_level.emit(id, level)
 
 @rpc("any_peer", "unreliable")
-func _handler_pose(pos: Vector3, yaw: float, pitch: float, mode: int, crouch: bool) -> void:
+func _handler_pose(pos: Vector3, yaw: float, pitch: float, mode: int, crouch: bool, desk: int) -> void:
 	var sender := multiplayer.get_remote_sender_id()
 	if roles.has(sender) and roles[sender] != "Runner":
-		handler_pose.emit(sender, pos, yaw, pitch, mode, crouch)
+		handler_pose.emit(sender, pos, yaw, pitch, mode, crouch, desk)
 
 @rpc("any_peer", "unreliable")
 func _phone_frame(bytes: PackedByteArray) -> void:

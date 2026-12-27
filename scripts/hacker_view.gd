@@ -39,6 +39,7 @@ var code_edit := LineEdit.new()
 var waiting_for := -1                  # the ability whose door code is being checked
 
 func setup(b, room_list: Array) -> void:
+	Net.desk_data.connect(_on_desk_data)
 	building = b
 	rooms = room_list
 	layer = 0
@@ -115,6 +116,12 @@ func setup(b, room_list: Array) -> void:
 	building.hack_result.connect(_on_hack_result)
 	_refresh()
 
+# the computer is shared: a button charged by one Handler is charged for the next one too
+func _on_desk_data(kind: String, data: Variant) -> void:
+	if kind == "charge" and data is Array and data.size() == 2 and int(data[0]) >= 0 and int(data[0]) < charged.size():
+		charged[int(data[0])] = bool(data[1])
+		_refresh()
+
 func _process(_delta: float) -> void:
 	status.text = "Building lights: %s" % ("ON" if building.lights_on else "OFF")
 
@@ -168,6 +175,7 @@ func _on_radio(text: String, at: float) -> void:
 # ---------- using an ability ----------
 func _use_instant(i: int) -> void:
 	charged[i] = false
+	Net.send_desk_data("charge", [i, false])
 	building.request_hack(1, 0)
 	_refresh()
 	_clear_side()
@@ -190,6 +198,7 @@ func _show_phone_picker(i: int) -> void:
 
 func _use_phone(i: int, index: int) -> void:
 	charged[i] = false
+	Net.send_desk_data("charge", [i, false])
 	building.request_hack(3, index)
 	_refresh()
 	_clear_side()
@@ -249,6 +258,7 @@ func _on_hack_result(ok: bool) -> void:
 	waiting_for = -1
 	if ok:
 		charged[i] = false
+		Net.send_desk_data("charge", [i, false])
 		_refresh()
 		_clear_side()
 		_label("ACCESS GRANTED", 30)
@@ -335,6 +345,7 @@ func _start_captcha(i: int) -> void:
 func _on_submit(text: String, i: int) -> void:
 	if text.strip_edges().to_lower() == expected.to_lower():
 		charged[i] = true
+		Net.send_desk_data("charge", [i, true])
 		_refresh()
 		_close_side()
 	else:

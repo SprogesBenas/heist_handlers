@@ -43,7 +43,7 @@ const ROCK_LIFE := 4.0               # seconds a rock flies at most
 const ROCK_SIZE := 0.12              # radius of the rock (metres)
 const ROCK_HIT_RADIUS := 0.6         # how close to the middle of your body (the head is big) a rock has to pass to hit you
 const ROLE_COLORS := {
-	"Runner": Color(1.0, 0.55, 0.15), "Navigator": Color(0.35, 0.6, 1.0), "Eyes": Color(0.3, 0.9, 0.45),
+	"Runner": Color(1.0, 0.55, 0.15), "Handler": Color(0.35, 0.6, 1.0), "Navigator": Color(0.35, 0.6, 1.0), "Eyes": Color(0.3, 0.9, 0.45),
 	"Locksmith": Color(1.0, 0.85, 0.2), "Hacker": Color(0.8, 0.45, 1.0),
 }
 const UITheme := preload("res://scripts/ui_theme.gd")   # the bright look of the menus

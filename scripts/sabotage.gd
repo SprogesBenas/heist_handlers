@@ -23,6 +23,7 @@ const INVERT := 8     # Runner: migraine, the controls are inverted for a while
 const SNEEZE := 9     # Runner: a sneeze quick-time event (mash SPACE). If it fails a guard hears it
 
 const SessionScript := preload("res://scripts/session.gd")
+const EVENTS_ENABLED := false   # switched off while the shared Handler room is being built (some events need the old bedrooms)
 const ROLES := ["Navigator", "Eyes", "Locksmith", "Hacker", "Runner"]
 const RUNNER_TYPES := [FLICKER, INVERT, SNEEZE]
 const WEIGHTS := {MIC: 3.0, FREEZE: 3.0, POWER: 2.0, MOM: 2.0, LINDA: 2.0, HEAT: 2.0, FLICKER: 2.0, INVERT: 1.5, SNEEZE: 2.5}   # how often each one comes up
@@ -78,7 +79,7 @@ func _process(delta: float) -> void:
 			_try_fire()
 
 func _unhandled_input(event: InputEvent) -> void:
-	if not DEBUG_KEYS or _ended:
+	if not EVENTS_ENABLED or not DEBUG_KEYS or _ended:
 		return
 	if event is InputEventKey and event.pressed and not event.echo and DEBUG_MAP.has(event.physical_keycode):
 		var ri := ROLES.find(my_role)
@@ -88,6 +89,8 @@ func _unhandled_input(event: InputEvent) -> void:
 
 # ---------- the director (host only) ----------
 func _try_fire() -> void:
+	if not EVENTS_ENABLED:
+		return
 	if _active_count() >= MAX_ACTIVE:
 		return
 	var options: Array = []   # [type, role_index, weight]

@@ -51,7 +51,7 @@ const COLS := 3
 const APPS := ["Messages", "Flappy"]
 const MAX_CHARS := 100
 const CHAT_KEEP := 200
-const ROLE_COLORS := {"Runner": "ffaa44", "Navigator": "6ab0ff", "Eyes": "6be07a", "Locksmith": "f2d95c", "Hacker": "c58aff"}
+const ROLE_COLORS := {"Runner": "ffaa44", "Handler": "6ab0ff", "Navigator": "6ab0ff", "Eyes": "6be07a", "Locksmith": "f2d95c", "Hacker": "c58aff"}
 # flappy bird (the numbers are in phone-screen pixels)
 const FL_GRAVITY := 1500.0
 const FL_FLAP := -470.0
