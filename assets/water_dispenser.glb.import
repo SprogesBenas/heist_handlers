@@ -3,13 +3,13 @@
 importer="scene"
 importer_version=1
 type="PackedScene"
-uid="uid://cstt1bus8rbny"
-path="res://.godot/imported/water_dispenser.glb-a96cbd82f9a9344254259be88704d288.scn"
+uid="uid://sm2puajgoh0"
+path="res://.godot/imported/water_dispenser.glb-966d7e77a4243c39d2e61bd9bd211db9.scn"
 
 [deps]
 
-source_file="res://assets2/water_dispenser.glb"
-dest_files=["res://.godot/imported/water_dispenser.glb-a96cbd82f9a9344254259be88704d288.scn"]
+source_file="res://assets/water_dispenser.glb"
+dest_files=["res://.godot/imported/water_dispenser.glb-966d7e77a4243c39d2e61bd9bd211db9.scn"]
 
 [params]
 

@@ -163,6 +163,39 @@ eyes_view.gd only has keys 1-6). The target is fixed per level, not random per h
 Checked with tools/check_levels.py and a headless Godot 4.6 load of all 7 levels (Steam stubbed).
 NOT yet playtested by a human.
 
+Fixes after the user's first playtest (2026-12-26; more issues still to be listed by the user):
+- Camera stayed tilted after a knockout: player.gd _apply_ko_camera wrote onto the camera, now onto cam_pivot
+  (reset every frame). Verified headless: camera rotation is zero after getting up.
+- Face features stretched on the round head: face.gd no longer projects from the front onto a height map. Each
+  feature has its own frame on the skin and is wrapped around it (distances measured along the skin, HEAD_R).
+  Verified with software renders, not yet seen in the game.
+
+Loading screen stuck at 67% (2026-12-27): happened with several run instances, once with one.
+- Suspected cause (NOT reproduced): threaded loader deadlock in loading_screen.gd _load_many (all files at once
+  with sub-threads). Now one file at a time, no sub-threads, plus an 8 s stall timeout that prints
+  "Loading screen: stuck on <file>". Waiting for the user to confirm it is gone.
+
+Changes (2026-12-27), tested headless only, not yet seen in game:
+- Guards walk their patrol during the countdown, without seeing or hearing (guard.gd). OPEN: a guard may now be
+  near the elevator when the doors open; asked the user whether to add a short grace period.
+- Rock hits throw the body about 3 m (character_rig.gd throw(), guard_rig.gd _knock_over). Guard gets up where
+  he lands. THROW_SPEED / THROW_UP constants set the distance.
+- Hiding box: others see the player's head in the box, looking where he looks (character_rig.gd set_boxed).
+  One player per box (waiting_room.gd box_taken).
+
+Performance pass (2026-12-27), for FPS drops mostly in the waiting room. Not yet confirmed by the user.
+- face.gd: shared corners, fewer triangles, finished meshes cached; mouth steps prebuilt one per frame.
+- phone.gd: screen read back asynchronously (no GPU stall); your mirror phone uses the live texture directly.
+- lobby_mirror.gd: draws only when the glass is on screen. waiting_room.gd: room shell casts no shadow.
+- "Limit in background" setting (default 30 fps) for unfocused windows. A normal frame rate limit already existed.
+- Seen in a software-Vulkan test setup only: the loading screen froze at 0% on the first frame (threaded loading).
+  If the user reports a loading hang again, try loading on the main thread.
+
+Keybinds (2026-12-27): new scripts/keys.gd (class_name Keys) holds every rebindable key; Settings has a
+Keybinds tab (pause_menu.gd). RULE for new code: use Keys.pressed()/Keys.down() and Keys.label() in hints,
+never a fixed KEY_ constant. Esc always works as back. Fixed: typing digits/Enter/Backspace, debug keys.
+Main menu gear icon centred. Tested headless and by screenshot.
+
 ------------------------------------------------------------------------------
 3. CURRENT STATE IN ONE PARAGRAPH
 ------------------------------------------------------------------------------

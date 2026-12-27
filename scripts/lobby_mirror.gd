@@ -13,8 +13,7 @@ extends Node3D
 
 const PX_HEIGHT := 704         # height of the picture in pixels (the width follows the glass shape). Lower = faster
 const FAR := 40.0              # how far the mirror sees into the room
-const SEE_COS := 0.2           # drawn only when the mirror is within this cosine of where you look (0.2 = about 78 degrees)
-const MAX_DIST := 18.0         # ...and closer than this (metres)
+const MAX_DIST := 18.0         # drawn only when the glass is on your screen and closer than this (metres)
 const FRAME := 0.12            # frame width (metres)
 const FRAME_COLOR := Color(0.55, 0.36, 0.2)
 const GLASS_TINT := Color(0.93, 0.96, 1.0)   # the glass is a little bluish
@@ -75,6 +74,17 @@ func _frame_piece(pos: Vector3, size: Vector3) -> void:
 	mi.position = pos
 	add_child(mi)
 
+# is any of the glass inside what the viewer's camera shows? (not when all four corners are beyond the same edge of the view)
+func _on_screen(gt: Transform3D) -> bool:
+	var corners: Array[Vector3] = []
+	for x in [-0.5, 0.5]:
+		for y in [-0.5, 0.5]:
+			corners.append(gt * Vector3(x * width, y * height, 0.0))
+	for plane: Plane in viewer.get_frustum():
+		if corners.all(func(c: Vector3): return plane.is_point_over(c)):
+			return false
+	return true
+
 func _process(_delta: float) -> void:
 	if vp == null or viewer == null or not is_instance_valid(viewer) or not viewer.is_inside_tree() or not is_inside_tree():
 		return
@@ -84,8 +94,7 @@ func _process(_delta: float) -> void:
 	var m0 := gt.origin                 # the middle of the glass
 	var eye := viewer.global_position
 	var dist := (eye - m0).dot(n)       # how far in front of the glass the eye is (negative = behind it)
-	var look := -viewer.global_transform.basis.z
-	var want := dist > 0.1 and dist < MAX_DIST and (m0 - eye).normalized().dot(look) > SEE_COS
+	var want := dist > 0.1 and dist < MAX_DIST and _on_screen(gt)
 	active = want
 	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS if want else SubViewport.UPDATE_DISABLED
 	if not want:

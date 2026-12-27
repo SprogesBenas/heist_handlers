@@ -89,6 +89,11 @@ const KICK_COOLDOWN := 0.12       # seconds before the same piece can be kicked 
 const GETUP_DELAY := {"Body": 0.0, "Foot_L": 0.1, "Foot_R": 0.1, "Hand_L": 0.15, "Hand_R": 0.15, "Head": 0.22}
 # measurements of character_teen.glb (metres): the torso mesh runs from -0.075 to 0.6 above the Body node
 const BODY_BOTTOM := 0.075
+const THROW_SPEED := 4.5          # a thrown rock: m/s he flies back...
+const THROW_UP := 3.0             # ...and up
+const THROW_SPIN := 6.0           # radians/s he tumbles with
+const BOXED_SCALE := 0.75         # in a hiding box he is shrunk so his big head fits inside...
+const BOXED_HEAD_Y := 0.57        # ...with the middle of the head this high over the floor (the eyes at the peek holes)
 const TORSO_DROP := 0.525         # how far the top of the torso (and so the head) drops when the torso is squashed to zero
 const HAND_DROP := 0.2625         # the hands hang at torso height: they drop half as far
 
@@ -113,6 +118,12 @@ var _rest_time := 0.0
 var asleep := false
 var owner_moves_node := false     # set by Player: THIS machine moves the character's spot (the others only receive it)
 var knock_impulse := Vector3.ZERO # set by Player just before a fall: the speed the pieces are thrown with (world space)
+var throw_dir := Vector3.ZERO     # a rock hit him: the direction he is thrown (waits here until the fall starts)
+var _fly_t := 0.0                 # while > 0 he is flying: the others' copies don't pull the pieces back yet
+var boxed := false                # sitting in a hiding box (see set_boxed)
+var _unboxed_scale := Vector3.ONE
+var _unboxed_pos := Vector3.ZERO
+var _box_floor := 0.0
 var _floor_y := 0.0               # world height of the floor under him while the pieces are simulated
 var _kick_cd := {}                # piece name -> seconds until it can be kicked again
 var _extra_s := 0.0               # (smoothed) how much more the head is tilted down for the others than the wall allows the body to lean
@@ -282,6 +293,10 @@ func set_phone(on: bool) -> void:
 		phone_node.visible = on
 
 # a picture of what is on his phone screen arrived
+func set_phone_screen_texture(tex: Texture2D) -> void:
+	if phone_node != null:
+		phone_node.set_screen_texture(tex)
+
 func set_phone_screen(img: Image) -> void:
 	_screen_img = img
 	if phone_node != null:
@@ -424,6 +439,7 @@ func _start_ragdoll() -> void:
 		rb[n] = b
 	knock_impulse = Vector3.ZERO
 	ragdoll = true
+	_apply_throw()
 
 func _inv_inertia(b: Dictionary) -> Basis:
 	var h: Vector3 = b["h"] * b["scale"]
@@ -685,7 +701,8 @@ func _physics_process(delta: float) -> void:
 		if _kick_cd[k] <= 0.0:
 			_kick_cd.erase(k)
 	_kick_check()
-	if not owner_moves_node:
+	_fly_t -= delta
+	if not owner_moves_node and _fly_t <= 0.0:
 		# somebody else's body: his spot (his head) comes from the network, the pieces are pulled over to it
 		var off := head_offset_world()
 		if off.length() > 0.01:
@@ -814,6 +831,68 @@ func _getup_apply(delta: float) -> void:
 		getting_up = 0.0
 		getup_from.clear()
 
+# ---------- thrown by a rock ----------
+func throw(dir: Vector3) -> void:
+	throw_dir = dir
+	if ragdoll:
+		_apply_throw()
+
+func _apply_throw() -> void:
+	var d := Vector3(throw_dir.x, 0.0, throw_dir.z)
+	throw_dir = Vector3.ZERO
+	if d.length() < 0.01:
+		return
+	d = d.normalized()
+	for n in rb:
+		var b: Dictionary = rb[n]
+		var v := d * THROW_SPEED + Vector3.UP * THROW_UP
+		var w := Vector3.UP.cross(d) * THROW_SPIN
+		if n == "Head":
+			v *= 1.15
+		elif n != "Body":
+			v += Vector3(randf_range(-1.5, 1.5), randf_range(0.0, 2.0), randf_range(-1.5, 1.5))
+			w = Vector3(randf_range(-7.0, 7.0), randf_range(-7.0, 7.0), randf_range(-7.0, 7.0))
+		b["v"] = v
+		b["w"] = w
+	_fly_t = 0.8
+	asleep = false
+	_rest_time = 0.0
+
+# ---------- in a hiding box ----------
+# Others see him squeezed into the box: only the head (and the torso under it), looking where the player looks, blinking and talking.
+func set_boxed(on: bool) -> void:
+	if on == boxed or parts.size() < 6:
+		return
+	boxed = on
+	if on:
+		_unboxed_scale = scale
+		_unboxed_pos = position
+		scale = Vector3.ONE * BOXED_SCALE
+		_box_floor = (get_parent() as Node3D).global_position.y if get_parent() is Node3D else 0.0
+		tumble.rotation = Vector3.ZERO
+	else:
+		scale = _unboxed_scale
+		position = _unboxed_pos
+	for n in ["Hand_L", "Hand_R", "Foot_L", "Foot_R", "Hat"]:
+		if parts.has(n):
+			(parts[n] as Node3D).visible = not on
+
+func _pose_boxed(delta: float) -> void:
+	for n in rest:
+		var node := parts[n] as Node3D
+		node.position = rest[n]
+		if n == "Head" or n == "Body":
+			node.rotation = Vector3.ZERO
+	look_s = lerpf(look_s, clampf(look_pitch, -0.7, 0.7), 1.0 - exp(-12.0 * delta))
+	var head := parts["Head"] as Node3D
+	# nod and peek about the MIDDLE of the head, so it never leaves the box
+	var turn_by := Basis.from_euler(Vector3(-look_s, sin(time * 0.9) * 0.12, sin(time * 0.6) * 0.04))
+	var mid := Vector3(0.0, 0.5, 0.0)
+	head.transform = Transform3D(turn_by, (rest["Head"] as Vector3) + mid - turn_by * mid)
+	# sink the whole body until the middle of the head is at the right height (the legs are under the floor, inside the box)
+	var centre := head.global_transform * mid
+	global_position.y += _box_floor + BOXED_HEAD_Y - centre.y
+
 # ---------- the walk and the wobble ----------
 func _process(delta: float) -> void:
 	if tumble == null or parts.size() < 6 or not is_visible_in_tree():
@@ -822,6 +901,10 @@ func _process(delta: float) -> void:
 	delta = clampf(delta, 0.0001, 1.0 / 30.0)
 	time += delta
 	_update_face(delta)
+	if boxed:
+		_pose_boxed(delta)
+		last_pos = global_position
+		return
 	var vel := (global_position - last_pos) / delta
 	last_pos = global_position
 	if vel.length() > 30.0:

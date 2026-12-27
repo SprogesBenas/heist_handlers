@@ -14,9 +14,9 @@ func _process(_delta: float) -> void:
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed:
-		if event.physical_keycode == KEY_UP:
+		if Keys.pressed(event, "mic_up"):
 			Mic.set_threshold(Mic.threshold_db + 2.0)
-		elif event.physical_keycode == KEY_DOWN:
+		elif Keys.pressed(event, "mic_down"):
 			Mic.set_threshold(Mic.threshold_db - 2.0)
 
 func _on_draw() -> void:
@@ -34,5 +34,5 @@ func _on_draw() -> void:
 	canvas.draw_rect(Rect2(x, y, w * lvl, h), col)
 	var tx := x + w * clampf(inverse_lerp(-60.0, 0.0, Mic.threshold_db), 0.0, 1.0)
 	canvas.draw_rect(Rect2(tx - 1, y - 4, 3, h + 8), Color.WHITE)
-	var label := "LOUD! Guards would hear you" if Mic.is_loud else "Mic level (Up/Down arrows move the white line)"
+	var label := "LOUD! Guards would hear you" if Mic.is_loud else "Mic level (%s move the white line)" % Keys.group(["mic_up", "mic_down"], "Up/Down arrows")
 	canvas.draw_string(font, Vector2(x, y - 8), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color.WHITE)

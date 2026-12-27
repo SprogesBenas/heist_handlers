@@ -76,7 +76,6 @@ var wardrobe_open := false
 var face_style_label := {}   # "eyes" / "nose" / "mouth" -> [Label, names]
 var face_sliders := {}       # setting name -> HSlider
 var _syncing_face := false
-var _mirror_phone_t := 0.0
 var rocks: Array = []                # the rocks in the air: {"node", "vel", "owner", "life"}
 var rock_ready_at := 0.0             # (seconds, Time.get_ticks_msec() / 1000) when you may throw again
 var rock_label: Label
@@ -154,6 +153,7 @@ func _build_environment() -> void:
 	add_child(lamp)
 
 func _build_room() -> void:
+	var first_child := get_child_count()
 	var wall := Color(0.82, 0.76, 0.66)
 	var t := 0.3   # wall thickness
 	_box(Vector3(0, -t / 2.0, 0), Vector3(ROOM_W + 2 * t, t, ROOM_D + 2 * t), Color(0.28, 0.3, 0.38))                 # floor (top surface at y = 0)
@@ -164,6 +164,9 @@ func _build_room() -> void:
 	_box(Vector3(ROOM_W / 2.0 + t / 2.0, ROOM_H / 2.0, 0), Vector3(t, ROOM_H, ROOM_D), wall)                          # right wall
 	_box(Vector3(0, 0.12, -ROOM_D / 2.0 + 0.02), Vector3(ROOM_W, 0.24, 0.04), Color(0.45, 0.35, 0.3), false)          # skirting board
 
+	for n in get_children().slice(first_child):
+		for m in n.find_children("*", "MeshInstance3D", true, false) + ([n] if n is MeshInstance3D else []):
+			(m as MeshInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var title := Label3D.new()
 	title.text = "WAITING ROOM"
 	title.font_size = 96
@@ -259,13 +262,13 @@ func set_runner_hidden(h: bool) -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		if wardrobe_open:
-			if event.physical_keycode == KEY_E or event.physical_keycode == KEY_ESCAPE:
+			if Keys.pressed(event, "interact") or Keys.is_back(event):
 				_close_wardrobe()
 				get_viewport().set_input_as_handled()
 			return
-		if event.physical_keycode == KEY_G:
+		if Keys.pressed(event, "rock"):
 			_try_throw_rock()
-		elif event.physical_keycode == KEY_E:
+		elif Keys.pressed(event, "interact"):
 			if my_stance == 3:
 				return   # knocked out: no buttons, no wardrobe (a wardrobe that is already open stays open, see above)
 			if _near_wardrobe() and me.hiding_box == null and not starting:
@@ -338,15 +341,15 @@ func _update_prompt() -> void:
 	elif my_stance == 3:
 		prompt.text = "You are knocked out!"
 	elif near == "" and _near_wardrobe() and me.hiding_box == null:
-		prompt.text = "Press E to open the wardrobe"
+		prompt.text = "Press %s to open the wardrobe" % Keys.label("interact")
 	elif near == "":
 		prompt.text = ""
 	elif not multiplayer.is_server():
 		prompt.text = "Only the host can press this button"
 	elif near == "start":
-		prompt.text = "Press E to start the game"
+		prompt.text = "Press %s to start the game" % Keys.label("interact")
 	else:
-		prompt.text = "Press E to assign random roles"
+		prompt.text = "Press %s to assign random roles" % Keys.label("interact")
 
 func _try_press_button() -> void:
 	# the host check is only for show: Net.assign_roles() and Net.start_heist() refuse to do anything on a client
@@ -445,7 +448,16 @@ func _apply_pos(id: int, p: Vector3, yaw: float, stance: int, hidden: bool, pitc
 	if a["rig"] != null and stance != a["stance"]:
 		(a["rig"] as CharacterRig).set_stance(stance)   # crouch, roll, lie on the floor
 	a["stance"] = stance
-	(a["node"] as Node3D).visible = not hidden          # in a box: gone (and his name tag too)
+	a["hidden"] = hidden
+	if a["rig"] != null:
+		(a["rig"] as CharacterRig).set_boxed(hidden)   # in a box: seen squeezed inside it
+	else:
+		(a["node"] as Node3D).visible = not hidden
+	(a["label"] as Node3D).visible = not hidden          # (no name tag giving him away)
+	(a["role"] as Node3D).visible = not hidden
+	# two people pressed E at the same moment: the one with the higher number climbs out again
+	if hidden and me.hiding_box != null and id < multiplayer.get_unique_id() and p.distance_to(me.hiding_box.global_position) < 0.6:
+		me._exit_hiding.call_deferred()
 	if a["fresh"]:   # first position: appear there instead of gliding in from the origin
 		a["fresh"] = false
 		(a["node"] as Node3D).position = p   # (the avatars are direct children of the room, which sits at the origin)
@@ -583,7 +595,7 @@ func _update_proxies(delta: float) -> void:
 		var rig = a["rig"]
 		for nm in ["Body", "Head"]:
 			var cs := proxy.get_node(nm) as CollisionShape3D
-			cs.disabled = not node.visible   # (hidden in a box: nothing there)
+			cs.disabled = not node.visible or bool(a.get("hidden", false))   # (hidden in a box: nothing there)
 			if cs.disabled:
 				continue
 			var shape := cs.shape as BoxShape3D
@@ -676,7 +688,7 @@ func _build_style_corner() -> void:
 	patch.position = Vector3(w.x - 0.32, 1.5, fz + 0.03)
 	add_child(patch)
 	var tag := Label3D.new()
-	tag.text = "WARDROBE\n(press E)"
+	Keys.live(tag, func(): return "WARDROBE\n(press %s)" % Keys.label("interact"))
 	tag.font_size = 48
 	tag.pixel_size = 0.006
 	tag.modulate = Color(0.2, 0.18, 0.16)
@@ -787,7 +799,7 @@ func _build_wardrobe_panel(layer: CanvasLayer) -> void:
 	face_row.add_child(reset)
 
 	var done := Button.new()
-	done.text = "Done (E)"
+	Keys.live(done, func(): return "Done (%s)" % Keys.label("interact"))
 	done.focus_mode = Control.FOCUS_NONE
 	done.pressed.connect(_close_wardrobe)
 	box.add_child(done)
@@ -929,16 +941,10 @@ func _update_my_reflection(delta: float) -> void:
 	var flash: bool = phone_up and me.flashlight.visible
 	if rig.flash_on != flash:
 		rig.set_flash(flash)
-	if phone_up and mirror != null and mirror.active:
-		_mirror_phone_t += delta
-		if _mirror_phone_t >= 0.2:   # a small picture of the phone's screen, like the others get
-			_mirror_phone_t = 0.0
-			var vp = ph.get("_vp")
-			if vp != null:
-				var img: Image = (vp as SubViewport).get_texture().get_image()
-				if img != null and not img.is_empty():
-					img.resize(114, 210, Image.INTERPOLATE_BILINEAR)
-					rig.set_phone_screen(img)
+	if phone_up and mirror != null and mirror.active:   # the reflection shows the phone's screen directly (no copy needed)
+		var vp = ph.get("_vp")
+		if vp != null:
+			rig.set_phone_screen_texture((vp as SubViewport).get_texture())
 
 # ---------- HUD ----------
 # Only a slim bar at the top: your role, the level, Leave. (The big legend with the player list, the shirt colours and the
@@ -991,7 +997,7 @@ func _build_hud() -> void:
 		bar.add_child(code_btn)
 
 	var esc := Label.new()
-	esc.text = "Esc: menu"
+	Keys.live(esc, func(): return "%s: menu" % Keys.label("back"))
 	esc.add_theme_font_size_override("font_size", 13)
 	esc.add_theme_color_override("font_outline_color", Color.BLACK)
 	esc.add_theme_constant_override("outline_size", 5)
@@ -1075,7 +1081,7 @@ func _update_rock_label() -> void:
 	if rock_label == null:
 		return
 	var left := rock_ready_at - Time.get_ticks_msec() / 1000.0
-	rock_label.text = "G: throw a rock" if left <= 0.0 else "Rock ready in %.1f s" % left
+	rock_label.text = "%s: throw a rock" % Keys.label("rock") if left <= 0.0 else "Rock ready in %.1f s" % left
 	rock_label.modulate = Color(1, 1, 1, 0.7 if left <= 0.0 else 0.45)
 
 func _try_throw_rock() -> void:
@@ -1144,7 +1150,8 @@ func _update_rocks(delta: float) -> void:
 		var dead: bool = float(r["life"]) <= 0.0
 		# did it hit ME? (only my own machine decides that; a rock never hits whoever threw it)
 		if not dead and int(r["owner"]) != my_id and not my_hidden and _rock_passes_me(from, to):
-			me.rock_hit(vel)   # (does nothing if I am already down: the rock is used up and the fall time is not extended)
+			if me.rock_hit(vel):   # (false if I am already down: the rock is used up and the fall time is not extended)
+				_tell_thrown(vel)   # so the others see me fly the same way
 			dead = true
 		# walls, furniture and the other players' bodies stop it
 		if not dead and space != null:
@@ -1163,6 +1170,42 @@ func _update_rocks(delta: float) -> void:
 			rocks.remove_at(i)
 
 # does the rock's path this frame pass close enough to the middle of my body (a vertical line, the big head included)?
+func box_taken(box: Node) -> bool:
+	for id in remote:
+		var a: Dictionary = remote[id]
+		if bool(a.get("hidden", false)) and (a["pos"] as Vector3).distance_to((box as Node3D).global_position) < 0.6:
+			return true
+	return false
+
+# I was hit: tell everybody which way I am being thrown
+func _tell_thrown(dir: Vector3) -> void:
+	if not Net.is_online():
+		return
+	if multiplayer.is_server():
+		for id in ready_peers:
+			_thrown_down.rpc_id(id, 1, dir)
+	elif has_roster:
+		_thrown_up.rpc_id(1, dir)
+
+@rpc("any_peer", "reliable")
+func _thrown_up(dir: Vector3) -> void:
+	if not is_inside_tree() or not multiplayer.is_server():
+		return
+	var id := multiplayer.get_remote_sender_id()
+	_show_thrown(id, dir)
+	for other in ready_peers:
+		if other != id:
+			_thrown_down.rpc_id(other, id, dir)
+
+@rpc("authority", "reliable")
+func _thrown_down(id: int, dir: Vector3) -> void:
+	if is_inside_tree():
+		_show_thrown(id, dir)
+
+func _show_thrown(id: int, dir: Vector3) -> void:
+	if remote.has(id) and remote[id]["rig"] != null:
+		(remote[id]["rig"] as CharacterRig).throw(dir)
+
 func _rock_passes_me(from: Vector3, to: Vector3) -> bool:
 	var g := me.global_position
 	var a := Vector3(g.x, g.y + 0.3, g.z)

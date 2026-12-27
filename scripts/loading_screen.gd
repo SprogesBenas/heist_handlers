@@ -21,6 +21,7 @@ const FADE_IN := 0.2
 const FADE_OUT := 0.35
 const SETTLE_FRAMES := 14       # frames the new scene gets behind the screen to build itself and draw once (shaders, first frame)
 const SETTLE_FRAMES_BY_SCENE := {"res://scenes/building.tscn": 40, "res://scenes/waiting_room.tscn": 24}
+const STALL_TIME := 8.0          # seconds without any progress before the screen gives up waiting for a file and goes on
 const BAR_SPEED := 7.0          # how fast the shown bar catches up with the real progress (per second)
 const TIPS := [
 	"Runner: whisper. The guards have ears.",
@@ -241,32 +242,35 @@ func _switch_to(path: String) -> void:
 			break
 	await _settle(SETTLE_FRAMES_BY_SCENE.get(path, SETTLE_FRAMES), 0.7, "Almost there...")
 
-# loads the resources on other threads, the bar follows the average progress (from..to)
+# loads the resources on another thread, the bar follows the progress (from..to).
+# ONE FILE AT A TIME and without sub-threads, on purpose: asking for everything at once, each on several threads, can make
+# Godot's loader deadlock (the files share scripts and models), and the screen then stayed at the same percentage for ever.
 func _load_many(paths: Array, from: float, to: float, status: String) -> void:
 	var list: Array[String] = []
 	for p in paths:
 		if ResourceLoader.exists(p):
-			ResourceLoader.load_threaded_request(p, "", true)
 			list.append(p)
-	if list.is_empty():
-		_set_target(to, status)
-		return
 	var tree := get_tree()
 	var arr := []
-	while true:
-		var total := 0.0
-		var pending := false
-		for p in list:
-			var st := ResourceLoader.load_threaded_get_status(p, arr)
-			if st == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
-				pending = true
-				total += float(arr[0]) if arr.size() > 0 else 0.0
-			else:
-				total += 1.0
-		_set_target(from + (to - from) * total / list.size(), status)
-		if not pending:
-			break
-		await tree.process_frame
+	for i in list.size():
+		var path := list[i]
+		if ResourceLoader.load_threaded_request(path, "", false) != OK:
+			continue
+		var last := -1.0
+		var moved_at := Time.get_ticks_msec()
+		while ResourceLoader.load_threaded_get_status(path, arr) == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			var done := float(arr[0]) if arr.size() > 0 else 0.0
+			_set_target(from + (to - from) * (i + done) / list.size(), status)
+			if done != last:
+				last = done
+				moved_at = Time.get_ticks_msec()
+			elif Time.get_ticks_msec() - moved_at > STALL_TIME * 1000.0:
+				push_warning("Loading screen: stuck on %s, going on without waiting" % path)
+				_set_target(to, status)
+				return   # (the rest is loaded when the game first needs it)
+			await tree.process_frame
+		_set_target(from + (to - from) * float(i + 1) / list.size(), status)
+	_set_target(to, status)
 
 # the new scene builds itself and is drawn a few times behind the screen (so nothing pops in afterwards); the bar goes on to 100%
 func _settle(frames: int, from: float, status: String) -> void:

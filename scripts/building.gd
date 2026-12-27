@@ -236,15 +236,15 @@ func _process(delta: float) -> void:
 		
 func _unhandled_input(event: InputEvent) -> void:
 	# G: throw a rock (it knocks the camera or the guard you are looking at out for a few seconds)
-	if event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_G:
+	if event is InputEventKey and event.pressed and not event.echo and Keys.pressed(event, "rock"):
 		if is_runner and rock_label != null and not won and not prepping and rocks_left > 0 and not (keypad != null and keypad.visible):
 			_throw_rock()
 	# the notebook: N opens / closes it whenever the Runner wants (not only at a keypad)
-	if notebook_panel != null and event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_N:
+	if notebook_panel != null and event is InputEventKey and event.pressed and not event.echo and Keys.pressed(event, "notebook"):
 		if not won and not (keypad != null and keypad.visible):
 			notebook_panel.visible = not notebook_panel.visible
 	if won and event is InputEventKey and event.pressed and not event.echo:
-		if event.physical_keycode == KEY_R:
+		if Keys.pressed(event, "again"):
 			if Net.is_online():
 				if SessionScript.is_active(Net.session):
 					Net.goto_shop()   # the shop, then back to the waiting room
@@ -705,7 +705,7 @@ func _update_objective() -> void:
 	elif has_target or has_decoy:
 		objective_label.text = "Got it! Get back to the green tile."
 	else:
-		objective_label.text = "Find the yellow cube. Press E to grab."
+		objective_label.text = "Find the yellow cube. Press %s to grab." % Keys.label("interact")
 
 var _end_head := ""   # the title of the end screen (the hint, the session money and the replay are added by _refresh_end_label)
 
@@ -722,12 +722,12 @@ func _show_win(time_taken: float) -> void:
 func _refresh_end_label() -> void:
 	if not won or _end_head == "":
 		return
-	var hint := "Press R to play again"
+	var hint := "Press %s to play again" % Keys.label("again")
 	if Net.is_online():
 		if SessionScript.is_active(Net.session):
-			hint = "Host: press R for the shop" if multiplayer.is_server() else "Waiting for the host..."
+			hint = "Host: press %s for the shop" % Keys.label("again") if multiplayer.is_server() else "Waiting for the host..."
 		else:
-			hint = "Host: press R to return to the lobby" if multiplayer.is_server() else "Waiting for the host..."
+			hint = "Host: press %s to return to the lobby" % Keys.label("again") if multiplayer.is_server() else "Waiting for the host..."
 	win_label.text = "%s%s\n\n%s" % [_end_head, SessionScript.result_text(Net.session), hint]
 	if sabotage != null:
 		win_label.text += sabotage.replay_text()
@@ -1085,7 +1085,7 @@ func _make_notebook() -> void:
 	layer.add_child(panel)
 	notebook_panel = panel
 	var hint := Label.new()
-	hint.text = "N: notebook"
+	Keys.live(hint, func(): return "%s: notebook" % Keys.label("notebook"))
 	hint.add_theme_font_size_override("font_size", 16)
 	hint.modulate = Color(1, 1, 1, 0.6)
 	hint.position = Vector2(24, 80)
@@ -1106,7 +1106,7 @@ func _make_rock_hud() -> void:
 func _update_rock_label(msg := "") -> void:
 	if rock_label == null:
 		return
-	rock_label.text = msg if msg != "" else ("G: throw a rock at a guard (%d left)" if has_eyes else "G: throw a rock at a camera or a guard (%d left)") % rocks_left
+	rock_label.text = msg if msg != "" else ("%s: throw a rock at a guard (%d left)" if has_eyes else "%s: throw a rock at a camera or a guard (%d left)") % [Keys.label("rock"), rocks_left]
 	rock_label.modulate = Color(1.0, 0.8, 0.3, 1.0) if msg != "" else Color(1, 1, 1, 0.7)
 	_rock_msg_t = 2.5 if msg != "" else 0.0
 

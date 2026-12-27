@@ -272,6 +272,13 @@ func talk_of(id: int) -> float:
 		return 0.0
 	return float(t["lvl"])
 
+# the frame rate is limited while the window is in the background (with several instances on one PC this matters a lot)
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_APPLICATION_FOCUS_IN:
+		GameSettings.load_settings()
+		GameSettings.focused = what == NOTIFICATION_APPLICATION_FOCUS_IN
+		GameSettings.apply_fps()
+
 func _process(delta: float) -> void:
 	if _face_dirty and Time.get_ticks_msec() / 1000.0 - _face_sent_at >= FACE_SEND_INTERVAL:
 		_flush_face()

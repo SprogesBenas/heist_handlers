@@ -209,7 +209,7 @@ func _gui_input(event: InputEvent) -> void:
 				strokes[strokes.size() - 1]["points"] = pts
 
 func _unhandled_key_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo and event.ctrl_pressed and event.keycode == KEY_Z:
+	if event is InputEventKey and event.pressed and not event.echo and event.ctrl_pressed and Keys.pressed(event, "undo"):
 		undo()
 
 func _click_tool(pos: Vector2) -> void:
@@ -271,7 +271,7 @@ func _draw_notes() -> void:
 	_draw_button(rects["undo"], "Undo", false)
 	_draw_button(rects["clear"], "Clear", false)
 	var hint_x: float = rects["clear"].end.x + 24.0
-	draw_string(font, Vector2(hint_x, 36.0), "Left mouse: draw    Right mouse: erase    Ctrl+Z: undo", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.75, 0.85, 1.0, 0.8))
+	draw_string(font, Vector2(hint_x, 36.0), "Left mouse: draw    Right mouse: erase    Ctrl+%s: undo" % Keys.label("undo"), HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.75, 0.85, 1.0, 0.8))
 	# the pen / eraser outline under the mouse
 	if hover.y >= BAR_H:
 		if eraser_on or action == "erase":

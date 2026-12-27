@@ -10,6 +10,7 @@ extends CanvasLayer
 const UITheme := preload("res://scripts/ui_theme.gd")   # the bright look of the menus
 const NO_MENU_SCENES := ["res://scenes/main_menu.tscn"]
 const FPS_OPTIONS := [0, 30, 60, 90, 120, 144, 240]
+const BACKGROUND_FPS_OPTIONS := [0, 15, 30, 60]
 const MSAA_NAMES := ["Off", "2x", "4x"]
 
 const MAIN_MENU := "res://scenes/main_menu.tscn"
@@ -19,6 +20,10 @@ var _root: Control
 var _main_page: Control
 var _settings_page: Control
 var _settings_scroll: Control
+var _capturing := ""          # the action that is waiting for a key
+var _key_buttons := {}        # action -> its button on the Keybinds tab
+var _general_tab: Control
+var _keys_tab: Control
 var _prev_mouse := Input.MOUSE_MODE_VISIBLE
 var _scene_when_opened: Node
 var _voice_slider: HSlider
@@ -33,6 +38,7 @@ func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	GameSettings.load_settings()
 	GameSettings.apply()
+	Keys.load_keys()
 	_build()
 	_root.visible = false
 
@@ -47,7 +53,7 @@ func _process(_delta: float) -> void:
 
 # ---------- keys ----------
 func _unhandled_input(event: InputEvent) -> void:
-	if is_open or not (event is InputEventKey) or not event.pressed or event.echo or event.physical_keycode != KEY_ESCAPE:
+	if is_open or not (event is InputEventKey) or not event.pressed or event.echo or not Keys.is_back(event):
 		return
 	var f := get_viewport().gui_get_focus_owner()
 	if f is LineEdit or f is TextEdit:
@@ -61,7 +67,13 @@ func _unhandled_input(event: InputEvent) -> void:
 func _input(event: InputEvent) -> void:
 	if not is_open or not (event is InputEventKey):
 		return
-	if event.pressed and not event.echo and event.physical_keycode == KEY_ESCAPE:
+	if _capturing != "":   # waiting for the new key of an action (Esc: keep the old one)
+		if event.pressed and not event.echo:
+			if event.physical_keycode != KEY_ESCAPE and event.physical_keycode != 0:
+				Keys.set_key(_capturing, event.physical_keycode)
+			_capturing = ""
+			_refresh_keys()
+	elif event.pressed and not event.echo and Keys.is_back(event):
 		if _settings_scroll.visible and not _settings_only:
 			_show_page(_main_page)
 		else:
@@ -89,6 +101,8 @@ func _close(give_mouse_back: bool) -> void:
 		return
 	is_open = false
 	_settings_only = false
+	_capturing = ""
+	_refresh_keys()
 	Net.menu_open = false
 	_root.visible = false
 	GameSettings.save_settings()
@@ -225,9 +239,19 @@ func _check(value: bool, text: String, cb: Callable) -> CheckBox:
 	return c
 
 func _build_settings_page() -> Control:
+	var page := VBoxContainer.new()
+	page.add_theme_constant_override("separation", 12)
+	page.add_child(_title("Settings"))
+	var tabs := HBoxContainer.new()
+	tabs.alignment = BoxContainer.ALIGNMENT_CENTER
+	tabs.add_theme_constant_override("separation", 8)
+	for t in ["General", "Keybinds"]:
+		var tab := _button(t, _show_tab.bind(t))
+		tab.custom_minimum_size = Vector2(190, 40)
+		tabs.add_child(tab)
+	page.add_child(tabs)
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", 12)
-	v.add_child(_title("Settings"))
 
 	v.add_child(_heading("Sound"))
 	v.add_child(_row("Master volume", _slider(GameSettings.master_volume, 1.0, func(x: float):
@@ -283,6 +307,15 @@ func _build_settings_page() -> Control:
 		GameSettings.max_fps = FPS_OPTIONS[i]
 		GameSettings.apply())
 	v.add_child(_row("Frame rate limit", fps))
+	var bg := OptionButton.new()
+	bg.focus_mode = Control.FOCUS_NONE
+	for f in BACKGROUND_FPS_OPTIONS:
+		bg.add_item("Same as above" if f == 0 else "%d" % f)
+	bg.select(maxi(0, BACKGROUND_FPS_OPTIONS.find(GameSettings.background_max_fps)))
+	bg.item_selected.connect(func(i: int):
+		GameSettings.background_max_fps = BACKGROUND_FPS_OPTIONS[i]
+		GameSettings.apply())
+	v.add_child(_row("Limit in background", bg))
 	var aa := OptionButton.new()
 	aa.focus_mode = Control.FOCUS_NONE
 	for n in MSAA_NAMES:
@@ -303,8 +336,72 @@ func _build_settings_page() -> Control:
 	hint.modulate = Color(1, 1, 1, 0.6)
 	v.add_child(hint)
 
-	v.add_child(_button("Back", func(): _close(true) if _settings_only else _show_page(_main_page)))
+	_general_tab = v
+	page.add_child(v)
+	_keys_tab = _build_keys_tab()
+	_keys_tab.visible = false
+	page.add_child(_keys_tab)
+	page.add_child(_button("Back", func(): _close(true) if _settings_only else _show_page(_main_page)))
+	return page
+
+func _show_tab(tab: String) -> void:
+	_capturing = ""
+	_refresh_keys()
+	_general_tab.visible = tab == "General"
+	_keys_tab.visible = tab == "Keybinds"
+	(_settings_scroll as ScrollContainer).scroll_vertical = 0
+
+func _build_keys_tab() -> Control:
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 8)
+	var hint := Label.new()
+	hint.text = "Click a key, then press the new one. Esc cancels. Red = used twice in the same group."
+	hint.add_theme_font_size_override("font_size", 14)
+	v.add_child(hint)
+	for section in Keys.SECTIONS:
+		v.add_child(_heading(section[0]))
+		for a in section.slice(1):
+			var action: String = a[0]
+			var box := HBoxContainer.new()
+			var key := _button("", func():
+				_capturing = action
+				_refresh_keys())
+			key.custom_minimum_size = Vector2(190, 36)
+			var reset := _button("Default", func():
+				_capturing = ""
+				Keys.reset(action)
+				_refresh_keys())
+			reset.custom_minimum_size = Vector2(90, 36)
+			reset.add_theme_font_size_override("font_size", 16)
+			box.add_child(key)
+			box.add_child(reset)
+			_key_buttons[action] = key
+			v.add_child(_row(a[1], box))
+	v.add_child(_button("Reset all keys to default", func():
+		_capturing = ""
+		Keys.reset()
+		_refresh_keys()))
+	_refresh_keys()
 	return v
+
+func _refresh_keys() -> void:
+	for section in Keys.SECTIONS:
+		var used := {}
+		for a in section.slice(1):
+			for c in Keys.codes(a[0]):
+				used[c] = int(used.get(c, 0)) + 1
+		for a in section.slice(1):
+			var b: Button = _key_buttons.get(a[0])
+			if b == null:
+				continue
+			var names := PackedStringArray(Keys.codes(a[0]).map(func(c): return Keys.key_name(c)))
+			b.text = "Press a key..." if _capturing == a[0] else " / ".join(names)
+			var twice: bool = Keys.codes(a[0]).any(func(c): return used[c] > 1)
+			for state in ["font_color", "font_hover_color", "font_pressed_color"]:
+				if twice:
+					b.add_theme_color_override(state, Color(0.85, 0.1, 0.1))
+				else:
+					b.remove_theme_color_override(state)
 
 func _sync_voice_slider() -> void:
 	var voice := Net.get_node_or_null("Voice")

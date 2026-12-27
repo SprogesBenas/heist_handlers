@@ -53,6 +53,9 @@ var alert := 0.0                  # 0..1: how tense he is (investigating = 0.5, 
 # --- falling apart (ragdoll): the same simulation as character_rig.gd ---
 const RAGDOLL_GRAVITY := 16.0
 const RAGDOLL_STEP := 1.0 / 120.0
+const THROW_SPEED := 4.0         # m/s a rock throws him back...
+const THROW_UP := 3.0            # ...and up
+const THROW_SPIN := 5.0          # radians/s he tumbles with
 const PIECE_SHRINK := 0.92
 const WORLD_MASK := 1
 const GETUP_TIME := 0.9
@@ -60,6 +63,8 @@ const MASSES := {"Body": 3.0, "Head": 2.0, "Hand_L": 0.3, "Hand_R": 0.3, "Foot_L
 const SLACK := {"Body": 0.0, "Head": 0.4, "Hand_L": 0.12, "Hand_R": 0.12, "Foot_L": 0.12, "Foot_R": 0.12}
 const GETUP_DELAY := {"Body": 0.0, "Foot_L": 0.1, "Foot_R": 0.1, "Hand_L": 0.15, "Hand_R": 0.15, "Head": 0.22}
 var ragdoll := false
+var throw_dir := Vector3.ZERO   # world direction the rock throws him (set by guard.gd just before the knockout)
+var _held := Transform3D()      # where the rig was when the pieces were last placed (they stay put in the world when the guard's spot moves)
 var rb := {}
 var getting_up := 0.0
 var getup_from := {}
@@ -275,18 +280,41 @@ func _process(delta: float) -> void:
 
 # the rock hit him in the face: he goes over backwards (a push on the torso and the head, then the simulation does the rest)
 func _knock_over() -> void:
-	# (the rig faces -Z: backwards is +Z). He is tipped back a little first, so he really goes over instead of balancing on his feet.
-	if rb.has("Body"):
-		var t: Dictionary = rb["Body"]
-		t["rot"] = (Basis(Vector3.RIGHT, 0.3) * (t["rot"] as Basis)).orthonormalized()
-		t["v"] = Vector3(0.0, 1.0, 2.6)
-		t["w"] = Vector3(5.0, 0.0, 0.0)
-	if rb.has("Head"):
-		(rb["Head"] as Dictionary)["v"] = Vector3(0.0, 0.5, 3.0)
-		(rb["Head"] as Dictionary)["w"] = Vector3(6.0, 0.0, 0.0)
-	for n in ["Hand_L", "Hand_R"]:
-		if rb.has(n):
-			(rb[n] as Dictionary)["v"] = Vector3(0.0, 1.5, 1.5)
+	# thrown like a rag doll: off his feet along the rock's flight, tumbling over backwards (the rig faces -Z: backwards is +Z)
+	var d := global_transform.basis.orthonormalized().inverse() * throw_dir
+	d.y = 0.0
+	d = d.normalized() if d.length() > 0.01 else Vector3(0.0, 0.0, 1.0)
+	var spin := Vector3.UP.cross(d)
+	throw_dir = Vector3.ZERO
+	for n in rb:
+		var b: Dictionary = rb[n]
+		var v := d * THROW_SPEED + Vector3.UP * THROW_UP
+		var w := spin * THROW_SPIN
+		if n == "Head":
+			v *= 1.15
+		elif n != "Body":
+			v += Vector3(randf_range(-1.5, 1.5), randf_range(0.0, 2.0), randf_range(-1.5, 1.5))
+			w = Vector3(randf_range(-6.0, 6.0), randf_range(-6.0, 6.0), randf_range(-6.0, 6.0))
+		b["v"] = v
+		b["w"] = w
+
+# keeps the lying pieces where they are in the world although the guard's spot (and so this rig) moves
+func _hold_in_world() -> void:
+	if not ragdoll or global_transform == _held:
+		return
+	var shift := global_transform.affine_inverse() * _held
+	var turn_by := shift.basis.orthonormalized()
+	for n in rb:
+		var b: Dictionary = rb[n]
+		b["pos"] = shift * (b["pos"] as Vector3)
+		b["rot"] = turn_by * (b["rot"] as Basis)
+		b["v"] = turn_by * (b["v"] as Vector3)
+		b["w"] = turn_by * (b["w"] as Vector3)
+	_held = global_transform
+
+# where his body is (world space)
+func down_spot() -> Vector3:
+	return global_transform * (rb["Body"]["pos"] as Vector3) if rb.has("Body") else global_position
 
 # ---------- falling apart: a small physics simulation ----------
 # Every piece is a box (taken from its mesh) with a mass. The simulation runs in the rig's own space (y up, the floor at y = 0), so
@@ -342,6 +370,7 @@ func _start_ragdoll() -> void:
 		b["v"] = v.limit_length(10.0)
 		b["w"] = w.limit_length(14.0)
 		rb[n] = b
+	_held = global_transform
 	ragdoll = true
 
 func _inv_inertia(b: Dictionary) -> Basis:
@@ -596,7 +625,10 @@ func _collide_world(b: Dictionary, iinv: Basis) -> void:
 
 # the simulation runs in the physics step, because it asks the physics world about walls
 func _physics_process(delta: float) -> void:
-	if not ragdoll or asleep or turn == null:
+	if not ragdoll or turn == null:
+		return
+	_hold_in_world()
+	if asleep:
 		return
 	var n := maxi(1, roundi(delta / RAGDOLL_STEP))
 	for i in n:
@@ -610,6 +642,7 @@ func _physics_process(delta: float) -> void:
 		asleep = true   # lying still: stop calculating
 
 func _ragdoll_apply() -> void:
+	_hold_in_world()
 	for n in rb:
 		var b: Dictionary = rb[n]
 		var rot: Basis = b["rot"]

@@ -18,11 +18,10 @@ const MOUTH_STEPS := 12             # the mouth is baked in this many openings (
 const MOUTH_EDGE := 0.02            # the mouth is a single layer, so it can use bigger triangles (it only has to follow the curve)
 const SMOOTH_SLACK := 0.003         # the smoothed surface may lie at most this far under the real one
 const MAX_EDGE := 0.02              # triangles are cut up until no edge is longer than this, so the face can bend with the round head (finer = slower to build)
-const HM_STEP := 0.01               # the head's surface is measured on a grid this fine (metres)...
-const HM_HALF_X := 0.56             # ...covering x from -this to +this...
-const HM_Y0 := -0.06                # ...and y from here...
-const HM_Y1 := 1.06                 # ...to here (Head-node space)
-const FLAT_Z := 0.5247              # used only if the head mesh is not known: a flat front at the cube's front face
+const HEAD_R := 0.53                # the head is almost a ball of this radius: face positions and sizes are measured ALONG its skin
+const MAP_STEP := 3.0               # the skin's distance from the middle of the head is measured every this many degrees...
+const MAP_YAW := 129.0              # ...from -this to +this left / right...
+const MAP_PITCH := 87.0             # ...and from -this to +this down / up
 const BLACK := Color(0.06, 0.05, 0.06)
 const WHITE := Color(0.97, 0.97, 0.95)
 const MOUTH_COLOR := Color(0.14, 0.03, 0.05)
@@ -71,13 +70,18 @@ var _mouth_mi: MeshInstance3D
 var _mouth_open := 0
 var _mouth_frames := {}              # opening step -> baked mesh (built the first time it is needed)
 var _mats := {}
-var _o := Vector2.ZERO               # origin and scale of the feature being built (for _add)
+var _o := Vector2.ZERO               # position on the face and scale of the feature being built (for _add)
 var _sc := 1.0
-var _hm := {}                       # the measured surface of the head (see _heightmap); empty = flat
-static var _hm_cache := {}          # mesh id -> heightmap (measured once, shared by every character)
+var _hm := {}                       # the measured surface of the head (see _surface_map); empty = a plain ball
+const MESH_CACHE_MAX := 800          # finished shapes kept for reuse (other characters, the other slider positions, scene changes)
+const PREWARM_AFTER := 0.4           # seconds after a change before the talking mouths are built ahead of time (one per frame)
+static var _mesh_cache := {}         # what went into a shape -> the finished mesh
+var _prewarm_wait := 0.0
+var _prewarm_step := 1
+static var _hm_cache := {}          # mesh id -> surface map (measured once, shared by every character)
 
 func _init() -> void:
-	position = Vector3(0.0, HEAD_CENTER_Y, 0.0)   # (the shapes carry their own z: they follow the surface of the head)
+	position = Vector3(0.0, HEAD_CENTER_Y, 0.0)   # (the middle of the head: every feature is placed on the skin around it)
 
 # ---------- the settings dictionary ----------
 static func default_face() -> Dictionary:
@@ -119,37 +123,34 @@ func rebuild(settings: Dictionary, skin: Color, layers: int, head_mesh: Mesh = n
 	_settings = clean(settings)
 	_skin = skin
 	_layers = layers
-	_hm = _heightmap(head_mesh) if head_mesh != null else {}
+	_hm = _surface_map(head_mesh) if head_mesh != null else {}
+	_prewarm_wait = PREWARM_AFTER
+	_prewarm_step = 1
+	set_process(true)
 	for c in get_children():
 		remove_child(c)
 		c.queue_free()
 	_eye_nodes.clear()
 	var s := _settings
 	# eyes (both are built with the same code, the second one is the mirror image)
-	var eyes_root := Node3D.new()
-	eyes_root.position = Vector3(0.0, float(s["eye_y"]), 0.0)
-	add_child(eyes_root)
 	for side in [-1.0, 1.0]:
-		var e := Node3D.new()
-		e.position = Vector3(side * float(s["eye_gap"]), 0.0, 0.0)
-		e.scale = Vector3(float(s["eye_size"]), float(s["eye_size"]), 1.0)
-		eyes_root.add_child(e)
 		_o = Vector2(side * float(s["eye_gap"]), float(s["eye_y"]))
 		_sc = float(s["eye_size"])
+		var e := Node3D.new()
+		e.transform = _frame(_o, _sc)
+		add_child(e)
 		_build_eye(e, int(s["eyes"]), side)
 		_eye_nodes.append(e)
 	# nose
-	var nose := Node3D.new()
-	nose.position = Vector3(0.0, float(s["nose_y"]), 0.0)
-	nose.scale = Vector3(float(s["nose_size"]), float(s["nose_size"]), 1.0)
-	add_child(nose)
 	_o = Vector2(0.0, float(s["nose_y"]))
 	_sc = float(s["nose_size"])
+	var nose := Node3D.new()
+	nose.transform = _frame(_o, _sc)
+	add_child(nose)
 	_build_nose(nose, int(s["nose"]))
 	# mouth (its mesh is redrawn by set_mouth)
 	_mouth_root = Node3D.new()
-	_mouth_root.position = Vector3(0.0, float(s["mouth_y"]), 0.0)
-	_mouth_root.scale = Vector3(float(s["mouth_size"]), float(s["mouth_size"]), 1.0)
+	_mouth_root.transform = _frame(Vector2(0.0, float(s["mouth_y"])), float(s["mouth_size"]))
 	add_child(_mouth_root)
 	_mouth_mi = MeshInstance3D.new()
 	_mouth_mi.material_override = _mat(MOUTH_COLOR)
@@ -203,151 +204,157 @@ func _add(parent: Node3D, tris: PackedVector2Array, color: Color, order: int, or
 
 # cut the triangles up (so they can bend), then lay every corner on the head's surface, SURFACE_GAP above it
 func _surface_mesh(tris: PackedVector2Array, origin: Vector2, scl: float, order: int, max_edge := MAX_EDGE) -> Mesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	# the same shape in the same place gives the same mesh: build it once. (Meshes are never changed afterwards, so they can be shared.)
+	var key := hash([tris, origin, scl, order, max_edge, _hm.get("id", 0)])
+	if _mesh_cache.has(key):
+		return _mesh_cache[key]
 	var lift := SURFACE_GAP + LAYER_STEP * order
-	var work: Array = []
-	for i in range(0, tris.size() - 2, 3):
-		work.append([tris[i], tris[i + 1], tris[i + 2]])
+	var frame := _frame(origin, scl)          # the node this mesh hangs on
+	var to_local := frame.affine_inverse()
+	var normal_basis := frame.basis.transposed()
+	var mid := _direction(origin)
+	var right := Vector3.UP.cross(mid).normalized()
+	var up := mid.cross(right)
+	# Neighbouring triangles share their corners: each spot is laid on the skin once and then only referred to by its number.
+	var seen := {}
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var indices := PackedInt32Array()
+	var work := PackedVector2Array(tris.slice(0, tris.size() - tris.size() % 3))
+	var limit := (max_edge / scl) * (max_edge / scl)
 	while not work.is_empty():
-		var t: Array = work.pop_back()
-		var a: Vector2 = t[0]
-		var b: Vector2 = t[1]
-		var c: Vector2 = t[2]
-		var longest := maxf(a.distance_to(b), maxf(b.distance_to(c), c.distance_to(a))) * scl
-		if longest > max_edge:
-			var ab := (a + b) * 0.5
-			var bc := (b + c) * 0.5
-			var ca := (c + a) * 0.5
-			work.append([a, ab, ca])
-			work.append([ab, b, bc])
-			work.append([ca, bc, c])
-			work.append([ab, bc, ca])
+		var n := work.size()
+		var a := work[n - 3]
+		var b := work[n - 2]
+		var c := work[n - 1]
+		work.resize(n - 3)
+		# too big? Halve the LONGEST edge only (both neighbours halve a shared edge at the same spot, so no cracks open). Cutting
+		# all three edges made thousands of tiny slivers out of the long thin triangles of a mouth or a brow.
+		var ab := a.distance_squared_to(b)
+		var bc := b.distance_squared_to(c)
+		var ca := c.distance_squared_to(a)
+		if maxf(ab, maxf(bc, ca)) > limit:
+			if ab >= bc and ab >= ca:
+				var m := (a + b) * 0.5
+				work.append_array([a, m, c, m, b, c])
+			elif bc >= ca:
+				var m := (b + c) * 0.5
+				work.append_array([b, m, a, m, c, a])
+			else:
+				var m := (c + a) * 0.5
+				work.append_array([c, m, b, m, a, b])
 			continue
-		for v in t:
-			var p: Vector2 = origin + (v as Vector2) * scl      # where this corner is on the face
-			var hx := p.x
-			var hy := p.y + HEAD_CENTER_Y                       # ...in the head's own space
-			var nrm := _surface_normal(hx, hy)
-			st.set_normal(nrm)
-			# (on a steep part of the head the lift is made bigger, so the gap measured straight out from the skin stays the same)
-			st.add_vertex(Vector3((v as Vector2).x, (v as Vector2).y, _surface_z(hx, hy) + lift / maxf(nrm.z, 0.45)))
-	return st.commit()
+		for v: Vector2 in [a, b, c]:
+			var at: int = seen.get(v, -1)
+			if at < 0:
+				# Walk from the feature's middle along the skin, as far and in the direction the flat drawing says. So a shape
+				# keeps its size and form wherever it sits, also far to the side or high up.
+				var off := v * scl
+				var dir := mid
+				var dist := off.length()
+				if dist > 0.00001:
+					var ang := dist / HEAD_R
+					dir = mid * cos(ang) + (right * off.x + up * off.y) / dist * sin(ang)
+				at = verts.size()
+				seen[v] = at
+				normals.append((normal_basis * dir).normalized())
+				verts.append(to_local * (dir * (_surface_r(dir) + lift)))
+			indices.append(at)
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	if _mesh_cache.size() >= MESH_CACHE_MAX:
+		_mesh_cache.clear()
+	_mesh_cache[key] = mesh
+	return mesh
+
+# The mouth has a dozen opening steps. They are built ahead of time, one per frame, so the first word doesn't stutter.
+func _process(delta: float) -> void:
+	if _prewarm_wait > 0.0:
+		_prewarm_wait -= delta
+		return
+	if _mouth_root == null or _prewarm_step > MOUTH_STEPS:
+		set_process(false)
+		return
+	_mouth_frame(_prewarm_step)
+	_prewarm_step += 1
 
 # ---------- the head's surface ----------
-# The head is a rounded shape, so a flat face in front of it would float. The mesh is measured once: for every point of a fine
-# grid, how far forward (+Z) is the skin? (Every triangle is rasterised and the furthest one wins.)
-static func _heightmap(mesh: Mesh) -> Dictionary:
+# which way from the middle of the head a spot on the face lies (p = metres along the skin right / up of the face's middle)
+static func _direction(p: Vector2) -> Vector3:
+	var d := p.length()
+	if d < 0.00001:
+		return Vector3(0.0, 0.0, 1.0)
+	var ang := d / HEAD_R
+	return Vector3(p.x / d * sin(ang), p.y / d * sin(ang), cos(ang))
+
+# where a feature's node sits: on the skin, facing straight out of it, upright
+func _frame(p: Vector2, scl: float) -> Transform3D:
+	var out := _direction(p)
+	var right := Vector3.UP.cross(out).normalized()
+	var up := out.cross(right)
+	return Transform3D(Basis(right * scl, up * scl, out), out * _surface_r(out))
+
+# The head is a low-poly rounded shape. It is measured once: in every direction from its middle, how far away is the skin?
+static func _surface_map(mesh: Mesh) -> Dictionary:
 	var key := mesh.get_instance_id()
 	if _hm_cache.has(key):
 		return _hm_cache[key]
-	var w := int(ceil(2.0 * HM_HALF_X / HM_STEP)) + 1
-	var h := int(ceil((HM_Y1 - HM_Y0) / HM_STEP)) + 1
-	var z := PackedFloat32Array()
-	z.resize(w * h)
-	z.fill(-1000.0)
+	var w := int(round(2.0 * MAP_YAW / MAP_STEP)) + 1
+	var h := int(round(2.0 * MAP_PITCH / MAP_STEP)) + 1
+	var r := PackedFloat32Array()
+	r.resize(w * h)
 	var f := mesh.get_faces()
-	for i in range(0, f.size() - 2, 3):
-		var a := f[i]
-		var b := f[i + 1]
-		var c := f[i + 2]
-		var det := (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
-		if absf(det) < 1e-9:
-			continue   # edge-on: nothing to measure
-		var x0 := maxi(0, int(floor((minf(a.x, minf(b.x, c.x)) + HM_HALF_X) / HM_STEP)))
-		var x1 := mini(w - 1, int(ceil((maxf(a.x, maxf(b.x, c.x)) + HM_HALF_X) / HM_STEP)))
-		var y0 := maxi(0, int(floor((minf(a.y, minf(b.y, c.y)) - HM_Y0) / HM_STEP)))
-		var y1 := mini(h - 1, int(ceil((maxf(a.y, maxf(b.y, c.y)) - HM_Y0) / HM_STEP)))
-		for gy in range(y0, y1 + 1):
-			var py := HM_Y0 + gy * HM_STEP
-			for gx in range(x0, x1 + 1):
-				var px := -HM_HALF_X + gx * HM_STEP
-				var l1 := ((px - a.x) * (c.y - a.y) - (c.x - a.x) * (py - a.y)) / det
-				var l2 := ((b.x - a.x) * (py - a.y) - (px - a.x) * (b.y - a.y)) / det
-				var l0 := 1.0 - l1 - l2
-				if l0 < -0.0001 or l1 < -0.0001 or l2 < -0.0001:
-					continue
-				var zz := l0 * a.z + l1 * b.z + l2 * c.z
-				if zz > z[gy * w + gx]:
-					z[gy * w + gx] = zz
+	var centre := Vector3(0.0, HEAD_CENTER_Y, 0.0)
+	for iy in h:
+		var pitch := deg_to_rad(-MAP_PITCH + iy * MAP_STEP)
+		for ix in w:
+			var yaw := deg_to_rad(-MAP_YAW + ix * MAP_STEP)
+			var dir := Vector3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch))
+			var far := 0.0
+			for i in range(0, f.size() - 2, 3):
+				var hit = Geometry3D.ray_intersects_triangle(centre, dir, f[i], f[i + 1], f[i + 2])
+				if hit != null:
+					far = maxf(far, centre.distance_to(hit))
+			r[iy * w + ix] = far if far > 0.0 else HEAD_R
 	# The low-poly head has creases between its flat sides. Layers lying on top of each other (a pupil on an eye) would be cut
-	# differently by them and flicker, so the measured surface is smoothed (a blur that only looks at cells that have skin).
-	var raw := z.duplicate()
+	# differently by them and flicker, so the measured surface is smoothed, but never to more than 3 mm under the real skin.
+	var raw := r.duplicate()
 	for _pass in 2:
-		for horizontal in [true, false]:
-			var out := PackedFloat32Array()
-			out.resize(w * h)
-			out.fill(-1000.0)
-			for gy in h:
-				for gx in w:
-					var i := gy * w + gx
-					if z[i] < -500.0:
-						continue
-					var sum := 0.0
-					var cnt := 0
-					for d in range(-2, 3):
-						var j := (gy * w + gx + d) if horizontal else ((gy + d) * w + gx)
-						var inside := (gx + d >= 0 and gx + d < w) if horizontal else (gy + d >= 0 and gy + d < h)
-						if inside and z[j] > -500.0:
-							sum += z[j]
-							cnt += 1
-					out[i] = sum / cnt
-			z = out
-	for i in z.size():   # ...but never more than 3 mm under the real skin (a ridge of the head must not poke through the face)
-		if z[i] > -500.0:
-			z[i] = maxf(z[i], raw[i] - SMOOTH_SLACK)
-	var hm := {"w": w, "h": h, "z": z}
+		var out := r.duplicate()
+		for iy in range(1, h - 1):
+			for ix in range(1, w - 1):
+				var sum := 0.0
+				for dy in range(-1, 2):
+					for dx in range(-1, 2):
+						sum += r[(iy + dy) * w + ix + dx]
+				out[iy * w + ix] = sum / 9.0
+		r = out
+	for i in r.size():
+		r[i] = maxf(r[i], raw[i] - SMOOTH_SLACK)
+	var hm := {"w": w, "h": h, "r": r, "id": key}
 	_hm_cache[key] = hm
 	return hm
 
-# how far forward the skin is at (x, y) in the head's space (smooth between the grid points; points without skin are ignored)
-func _surface_z(x: float, y: float) -> float:
+# how far the skin is from the middle of the head in this direction (smooth between the measured points)
+func _surface_r(dir: Vector3) -> float:
 	if _hm.is_empty():
-		return FLAT_Z
+		return HEAD_R
 	var w: int = _hm["w"]
 	var h: int = _hm["h"]
-	var z: PackedFloat32Array = _hm["z"]
-	var fx := (x + HM_HALF_X) / HM_STEP
-	var fy := (y - HM_Y0) / HM_STEP
-	var ix := int(floor(fx))
-	var iy := int(floor(fy))
+	var r: PackedFloat32Array = _hm["r"]
+	var fx := clampf((rad_to_deg(atan2(dir.x, dir.z)) + MAP_YAW) / MAP_STEP, 0.0, w - 1.001)
+	var fy := clampf((rad_to_deg(asin(clampf(dir.y, -1.0, 1.0))) + MAP_PITCH) / MAP_STEP, 0.0, h - 1.001)
+	var ix := int(fx)
+	var iy := int(fy)
 	var tx := fx - ix
-	var ty := fy - iy
-	var sum := 0.0
-	var wsum := 0.0
-	for dy in 2:
-		for dx in 2:
-			var gx := ix + dx
-			var gy := iy + dy
-			if gx < 0 or gy < 0 or gx >= w or gy >= h:
-				continue
-			var v := z[gy * w + gx]
-			if v < -500.0:
-				continue
-			var wt := (tx if dx == 1 else 1.0 - tx) * (ty if dy == 1 else 1.0 - ty)
-			sum += v * wt
-			wsum += wt
-	if wsum < 0.0001:
-		return 0.0   # no skin here (past the edge of the head): the shape sinks into the head and is not seen
-	return sum / wsum
-
-# the way the skin faces at (x, y), so the shapes are lit like the head around them (read straight from the grid: cheap)
-func _surface_normal(x: float, y: float) -> Vector3:
-	if _hm.is_empty():
-		return Vector3(0.0, 0.0, 1.0)
-	var w: int = _hm["w"]
-	var h: int = _hm["h"]
-	var z: PackedFloat32Array = _hm["z"]
-	var gx := clampi(roundi((x + HM_HALF_X) / HM_STEP), 2, w - 3)
-	var gy := clampi(roundi((y - HM_Y0) / HM_STEP), 2, h - 3)
-	var zl := z[gy * w + gx - 2]
-	var zr := z[gy * w + gx + 2]
-	var zd := z[(gy - 2) * w + gx]
-	var zu := z[(gy + 2) * w + gx]
-	if zl < -500.0 or zr < -500.0 or zd < -500.0 or zu < -500.0:
-		return Vector3(0.0, 0.0, 1.0)
-	var d := 4.0 * HM_STEP
-	return Vector3(-(zr - zl) / d, -(zu - zd) / d, 1.0).normalized()
+	var low := lerpf(r[iy * w + ix], r[iy * w + ix + 1], tx)
+	var high := lerpf(r[(iy + 1) * w + ix], r[(iy + 1) * w + ix + 1], tx)
+	return lerpf(low, high, fy - iy)
 
 # ---------- shapes ----------
 static func _ellipse(cx: float, cy: float, rx: float, ry: float, segs := 16) -> PackedVector2Array:

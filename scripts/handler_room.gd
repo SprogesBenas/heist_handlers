@@ -657,18 +657,18 @@ func _physics_process(delta: float) -> void:
 		_update_stamina_bar()
 		return
 	var dir := Vector2.ZERO
-	if Input.is_physical_key_pressed(KEY_W): dir.y -= 1
-	if Input.is_physical_key_pressed(KEY_S): dir.y += 1
-	if Input.is_physical_key_pressed(KEY_A): dir.x -= 1
-	if Input.is_physical_key_pressed(KEY_D): dir.x += 1
+	if Keys.down("forward"): dir.y -= 1
+	if Keys.down("back_move"): dir.y += 1
+	if Keys.down("left"): dir.x -= 1
+	if Keys.down("right"): dir.x += 1
 	var typing: bool = phone != null and phone.captures_keys()   # typing in the phone chat must not walk you around
 	if typing:
 		dir = Vector2.ZERO
 	var move := (Basis(Vector3.UP, yaw) * Vector3(dir.x, 0.0, dir.y)).normalized()
 	# the same walking as the Runner's (player.gd): speed, Shift sprint with stamina, C / Ctrl crouch
-	crouching = not typing and (Input.is_physical_key_pressed(KEY_C) or Input.is_physical_key_pressed(KEY_CTRL))
+	crouching = not typing and Keys.down("crouch")
 	var moving := dir != Vector2.ZERO
-	var sprint := moving and not crouching and not exhausted and stamina > 0.0 and Input.is_physical_key_pressed(KEY_SHIFT)
+	var sprint := moving and not crouching and not exhausted and stamina > 0.0 and Keys.down("sprint")
 	var speed := PlayerScript.SPEED * (PlayerScript.CROUCH_SPEED_FACTOR if crouching else 1.0)
 	if sprint:
 		speed = PlayerScript.SPRINT_SPEED
@@ -726,7 +726,7 @@ func _update_prompt(delta: float) -> void:
 	var looking := mode == Mode.SEATED or mode == Mode.WALK
 	crosshair.visible = looking and not cursor_free
 	if looking and cursor_free:
-		prompt.text = "Mouse is free: click in the game to go back   |   Esc: menu"
+		prompt.text = "Mouse is free: click in the game to go back   |   %s: menu" % Keys.label("back")
 		return
 	if alert_text != "":
 		prompt.text = alert_text
@@ -744,21 +744,21 @@ func _update_prompt(delta: float) -> void:
 			if cp != "":
 				prompt.text = cp
 			elif _aimed_monitor(center) != -1:
-				prompt.text = "Click: use this monitor   |   Space: stand up   |   Esc: menu"
+				prompt.text = "Click: use this monitor   |   %s: stand up   |   %s: menu" % [Keys.label("stand"), Keys.label("back")]
 			else:
-				prompt.text = "Look around   |   1 / 2: use a monitor   |   Space: stand up   |   Esc: menu"
+				prompt.text = "Look around   |   %s / %s: use a monitor   |   %s: stand up   |   %s: menu" % [Keys.label("monitor1"), Keys.label("monitor2"), Keys.label("stand"), Keys.label("back")]
 		Mode.WALK:
 			var target = _look_target()
 			if target == chair_body:
-				prompt.text = "E: sit down"
+				prompt.text = "%s: sit down" % Keys.label("interact")
 			elif target == door_body:
-				prompt.text = "E: close the door" if door_open else "E: open the door"
+				prompt.text = Keys.label("interact") + (": close the door" if door_open else ": open the door")
 			elif _context_prompt(target) != "":
 				prompt.text = _context_prompt(target)
 			else:
-				prompt.text = "WASD: walk   |   look at your chair and press E to sit   |   Esc: menu"
+				prompt.text = "%s: walk   |   look at your chair and press %s to sit   |   %s: menu" % [Keys.group(["forward", "left", "back_move", "right"], "WASD"), Keys.label("interact"), Keys.label("back")]
 		_:
-			prompt.text = "Tab: other monitor   |   Esc: lean back"
+			prompt.text = "%s: other monitor   |   Esc: lean back" % Keys.label("other_monitor")
 
 func _say(text: String) -> void:
 	message = text
@@ -814,7 +814,7 @@ func _input(event: InputEvent) -> void:
 		if phone.is_open and phone.handle_key(event):   # arrow keys, typing in the chat, the games, Esc
 			get_viewport().set_input_as_handled()
 			return
-		if event.physical_keycode == KEY_P:   # raise / put away your phone
+		if Keys.pressed(event, "phone"):   # raise / put away your phone
 			phone.toggle()
 			get_viewport().set_input_as_handled()
 			return
@@ -840,19 +840,18 @@ func _input_seated(event: InputEvent) -> void:
 	if event is InputEventMouseMotion:
 		_look(event, true)
 	elif event is InputEventKey and event.pressed and not event.echo:
-		match event.physical_keycode:
-			KEY_SPACE:
-				_stand()
+		if Keys.pressed(event, "stand"):
+			_stand()
+			get_viewport().set_input_as_handled()
+		elif Keys.pressed(event, "monitor1"):
+			_enter_monitor(Mode.MAIN)
+			get_viewport().set_input_as_handled()
+		elif Keys.pressed(event, "monitor2"):
+			_enter_monitor(Mode.SIDE)
+			get_viewport().set_input_as_handled()
+		elif Keys.pressed(event, "interact"):
+			if _interact():
 				get_viewport().set_input_as_handled()
-			KEY_1:
-				_enter_monitor(Mode.MAIN)
-				get_viewport().set_input_as_handled()
-			KEY_2:
-				_enter_monitor(Mode.SIDE)
-				get_viewport().set_input_as_handled()
-			KEY_E:
-				if _interact():
-					get_viewport().set_input_as_handled()
 	elif event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 		var center := get_viewport().get_visible_rect().size / 2.0
 		var m := _aimed_monitor(center)
@@ -876,7 +875,7 @@ func _input_walk(event: InputEvent) -> void:
 		return
 	if event is InputEventMouseMotion:
 		_look(event, false)
-	elif event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_E:
+	elif event is InputEventKey and event.pressed and not event.echo and Keys.pressed(event, "interact"):
 		var target = _look_target()
 		if target == chair_body:
 			_sit()
@@ -888,11 +887,11 @@ func _input_walk(event: InputEvent) -> void:
 
 func _input_monitor(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
-		if event.physical_keycode == KEY_ESCAPE:
+		if Keys.is_back(event, true):
 			_leave_monitor()
 			get_viewport().set_input_as_handled()
 			return
-		if event.physical_keycode == KEY_TAB:
+		if Keys.pressed(event, "other_monitor"):
 			_set_mode(Mode.SIDE if mode == Mode.MAIN else Mode.MAIN)
 			get_viewport().set_input_as_handled()
 			return
@@ -966,7 +965,7 @@ func sab_start(type: int) -> void:
 				call_t = 0.0
 				ring_player.play()
 				phone.set_call(1)
-				warn("Your phone is ringing! Press P, then the left arrow declines and the right arrow answers", 6.0)
+				warn("Your phone is ringing! Press %s, then %s declines and %s answers" % [Keys.label("phone"), Keys.label("phone_left"), Keys.label("phone_right")], 6.0)
 		Sab.HEAT:
 			if heat <= 0.0:
 				heat = 1.0
@@ -1320,7 +1319,7 @@ func _drop_fan() -> void:
 
 # while you hold E and look at the PC with the fan in your hand, the PC cools down
 func _blow(delta: float) -> void:
-	var blowing := heat > 0.0 and mode == Mode.WALK and Input.is_physical_key_pressed(KEY_E) and _look_target() == tower_body
+	var blowing := heat > 0.0 and mode == Mode.WALK and Keys.down("interact") and _look_target() == tower_body
 	fan_blades.rotation.z += (25.0 if blowing else 3.0) * delta
 	if not blowing:
 		return
@@ -1500,17 +1499,17 @@ func _set_power(off: bool) -> void:
 # ---------- E on something that is broken ----------
 func _context_prompt(target: Object) -> String:
 	if fan_held and heat > 0.0:
-		return "Hold E: blow the fan at the PC" if target == tower_body else "Aim the fan at the PC (the tower beside your desk) and hold E"
+		return "Hold %s: blow the fan at the PC" % Keys.label("interact") if target == tower_body else "Aim the fan at the PC (the tower beside your desk) and hold %s" % Keys.label("interact")
 	if target == fan_body and heat > 0.0:
-		return "E: pick up the fan"
+		return "%s: pick up the fan" % Keys.label("interact")
 	if target == null:
 		return ""
 	if target == mic_plug and mic_unplugged:
-		return "E: plug the mic cable back in"
+		return "%s: plug the mic cable back in" % Keys.label("interact")
 	if target == side_body:
-		return "E: turn this monitor off" if side_on else "E: turn this monitor on"
+		return Keys.label("interact") + (": turn this monitor off" if side_on else ": turn this monitor on")
 	if target == fuse_body and power_out:
-		return "E: flip the breaker"
+		return "%s: flip the breaker" % Keys.label("interact")
 
 	return ""
 

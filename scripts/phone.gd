@@ -344,7 +344,8 @@ func _build_ui() -> void:
 		var app_label := _label(_home, APPS[i], Vector2(x - 10, y + 88), 16)
 		app_label.size = Vector2(106, 22)
 		app_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var hint := _label(_home, "arrows: move   ENTER: open   F: flash   ESC: put away", Vector2(0, UI_H - 34), 15)
+	var hint := _label(_home, "", Vector2(0, UI_H - 34), 15)
+	Keys.live(hint, func(): return "%s: move   %s: open   %s: flash   %s: put away" % [Keys.group(["phone_left", "phone_right", "phone_up", "phone_down"], "arrows"), Keys.label("phone_open").to_upper(), Keys.label("flash"), Keys.label("back").to_upper()])
 	hint.size = Vector2(UI_W, 24)
 	hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 
@@ -482,7 +483,7 @@ func handle_key(event: InputEventKey) -> bool:
 	if not is_open:
 		return false
 	var key := event.physical_keycode
-	if key == KEY_ESCAPE:
+	if Keys.is_back(event, app == "messages"):
 		if call_mode == 0 and app != "":
 			app = ""
 			_fl_state = 0
@@ -491,37 +492,36 @@ func handle_key(event: InputEventKey) -> bool:
 			close()   # from the home screen (or during a call) Esc puts the phone away
 		return true
 	if call_mode == 1:
-		if key == KEY_LEFT:
+		if Keys.pressed(event, "phone_left"):
 			call_declined.emit()
 			return true
-		if key == KEY_RIGHT:
+		if Keys.pressed(event, "phone_right"):
 			call_answered.emit()
 			return true
-		return key == KEY_UP or key == KEY_DOWN
+		return Keys.pressed(event, "phone_up") or Keys.pressed(event, "phone_down")
 	if call_mode == 2:
 		return true   # listening to Aunt Linda: nothing works
 	if app == "messages":
 		return _chat_key(event)
 	if app == "flappy":
-		if key == KEY_UP or key == KEY_SPACE:
+		if Keys.pressed(event, "phone_up") or Keys.pressed(event, "flap"):
 			_flappy_flap()
 		return true
 	var col := selected % COLS
 	var row := selected / COLS
-	match key:
-		KEY_ENTER, KEY_KP_ENTER:
-			_open_app(selected)
-			return true
-		KEY_LEFT:
-			col = maxi(col - 1, 0)
-		KEY_RIGHT:
-			col = mini(col + 1, COLS - 1)
-		KEY_UP:
-			row = maxi(row - 1, 0)
-		KEY_DOWN:
-			row = mini(row + 1, (APPS.size() - 1) / COLS)
-		_:
-			return false   # (P on the home screen: the owner puts the phone away)
+	if Keys.pressed(event, "phone_open"):
+		_open_app(selected)
+		return true
+	elif Keys.pressed(event, "phone_left"):
+		col = maxi(col - 1, 0)
+	elif Keys.pressed(event, "phone_right"):
+		col = mini(col + 1, COLS - 1)
+	elif Keys.pressed(event, "phone_up"):
+		row = maxi(row - 1, 0)
+	elif Keys.pressed(event, "phone_down"):
+		row = mini(row + 1, (APPS.size() - 1) / COLS)
+	else:
+		return false   # (the phone key on the home screen: the owner puts the phone away)
 	selected = mini(row * COLS + col, APPS.size() - 1)
 	_update_selection()
 	return true
@@ -562,12 +562,33 @@ func _process(delta: float) -> void:
 # ---------- the others see your screen ----------
 # a small JPEG of the interface goes to everybody (Net.phone_frame); their copy of your phone shows it on its glowing screen
 func _share_frame() -> void:
-	var img := _vp.get_texture().get_image()
-	if img == null or img.is_empty():
+	# Reading a picture back from the graphics card with get_image() makes the game WAIT for the card (a stutter, five times a
+	# second). Where the renderer allows it, the picture is asked for and arrives a few frames later without anybody waiting.
+	var rd := RenderingServer.get_rendering_device()
+	if rd != null:
+		var tex := RenderingServer.texture_get_rd_texture(_vp.get_texture().get_rid())
+		if tex.is_valid() and rd.texture_get_data_async(tex, 0, _on_screen_data) == OK:
+			return
+	_send_screen(_vp.get_texture().get_image())   # (Compatibility renderer: no other way)
+
+func _on_screen_data(data: PackedByteArray) -> void:
+	if not is_open or data.size() != UI_W * UI_H * 4:
+		return
+	_send_screen(Image.create_from_data(UI_W, UI_H, false, Image.FORMAT_RGBA8, data))
+
+func _send_screen(img: Image) -> void:
+	if img == null or img.is_empty() or not Net.is_online():
 		return
 	img.resize(SHARE_W, SHARE_H, Image.INTERPOLATE_BILINEAR)
 	img.convert(Image.FORMAT_RGB8)
 	Net.send_phone_frame(img.save_jpg_to_buffer(SHARE_QUALITY))
+
+# the live screen itself on this (ghost) phone: for your own reflection, which needs no copy of the picture at all
+func set_screen_texture(tex: Texture2D) -> void:
+	if _screen_mat == null or _screen_mat.albedo_texture == tex:
+		return
+	_screen_mat.albedo_texture = tex
+	_screen_mat.albedo_color = Color.WHITE
 
 # (ghost phones) a picture of the owner's screen arrived
 func set_screen_image(img: Image) -> void:
@@ -784,7 +805,9 @@ func _build_flappy() -> void:
 	_fl_msg.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_fl_msg.add_theme_color_override("font_outline_color", Color.BLACK)
 	_fl_msg.add_theme_constant_override("outline_size", 8)
-	_label(_flappy, "ESC: back", Vector2(14, UI_H - 36), 18).add_theme_color_override("font_color", Color(0.3, 0.25, 0.1))
+	var back := _label(_flappy, "", Vector2(14, UI_H - 36), 18)
+	Keys.live(back, func(): return "%s: back" % Keys.label("back").to_upper())
+	back.add_theme_color_override("font_color", Color(0.3, 0.25, 0.1))
 
 func _flappy_reset() -> void:
 	_fl_state = 0
@@ -797,7 +820,7 @@ func _flappy_reset() -> void:
 		p["x"] = UI_W + 120.0 + i * FL_SPACING
 		p["gap"] = randf_range(170.0, FL_GROUND_Y - 170.0)
 		p["scored"] = false
-	_fl_msg.text = "FLAPPY\nUP arrow: flap"
+	_fl_msg.text = "FLAPPY\n%s: flap" % Keys.group(["phone_up"], "UP arrow")
 	_flappy_draw()
 
 func _flappy_flap() -> void:

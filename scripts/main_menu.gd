@@ -266,6 +266,7 @@ func _build_corners() -> void:
 	_gear = Button.new()
 	_gear.icon = _gear_icon()
 	_gear.expand_icon = true
+	_gear.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER   # (a Button puts its icon at the left unless told otherwise)
 	_gear.theme_type_variation = "GearButton"
 	_gear.custom_minimum_size = Vector2(68, 68)
 	_gear.focus_mode = Control.FOCUS_NONE

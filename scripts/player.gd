@@ -158,7 +158,7 @@ func _ready() -> void:
 	var hint_layer := CanvasLayer.new()
 	add_child(hint_layer)
 	hint_label = Label.new()
-	hint_label.text = "Hiding  -  press E to come out"
+	Keys.live(hint_label, func(): return "Hiding  -  press %s to come out" % Keys.label("interact"))
 	hint_label.add_theme_font_size_override("font_size", 26)
 	hint_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
 	hint_label.grow_horizontal = Control.GROW_DIRECTION_BOTH
@@ -176,7 +176,7 @@ func _ready() -> void:
 	qte_box.offset_bottom = -110.0
 	qte_box.visible = false
 	var qte_label := Label.new()
-	qte_label.text = "AAA-AAA... SNEEZE! Mash SPACE to hold it in!"
+	Keys.live(qte_label, func(): return "AAA-AAA... SNEEZE! Mash %s to hold it in!" % Keys.label("sneeze").to_upper())
 	qte_label.add_theme_font_size_override("font_size", 34)
 	qte_label.add_theme_color_override("font_outline_color", Color.BLACK)
 	qte_label.add_theme_constant_override("outline_size", 10)
@@ -454,7 +454,7 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		if phone.is_open and phone.handle_key(event):   # arrows, typing in the chat, the games, Esc
 			get_viewport().set_input_as_handled()
-		elif event.physical_keycode == KEY_P and stance != Stance.STUMBLE:
+		elif Keys.pressed(event, "phone") and stance != Stance.STUMBLE:
 			phone.toggle()   # raise / put away the phone
 			get_viewport().set_input_as_handled()
 
@@ -469,25 +469,25 @@ func _unhandled_input(event: InputEvent) -> void:
 		head.rotate_x(-event.relative.y * MOUSE_SENS * inv)
 		head.rotation.x = clampf(head.rotation.x, deg_to_rad(-85), deg_to_rad(85))
 	elif event is InputEventKey and event.pressed and not event.echo:
-		if qte_active and event.physical_keycode == KEY_SPACE:
+		if qte_active and Keys.pressed(event, "sneeze"):
 			_qte_press()
 			get_viewport().set_input_as_handled()
 			return
-		if stance == Stance.STUMBLE and event.physical_keycode != KEY_ESCAPE:
+		if stance == Stance.STUMBLE and not Keys.is_back(event):
 			return   # nothing but Esc works while he's down
-		if event.physical_keycode == KEY_F:
+		if Keys.pressed(event, "flash"):
 			if phone == null or not phone.is_open:
 				pass   # the flash is the phone's: take the phone out first (P)
 			elif sab_flicker > 0.0:
 				flick_user_on = not flick_user_on
 			else:
 				flashlight.visible = not flashlight.visible
-		elif event.physical_keycode == KEY_E:
+		elif Keys.pressed(event, "interact"):
 			if hiding_box != null:
 				_exit_hiding()
 			else:
 				_try_interact()
-		elif event.physical_keycode == KEY_C or event.physical_keycode == KEY_CTRL:
+		elif Keys.pressed(event, "crouch"):
 			_try_roll()   # crouch while sprinting = roll
 	elif event is InputEventMouseButton and event.pressed:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
@@ -523,6 +523,9 @@ func _box_in_front() -> Node:
 	return best
 
 func _enter_hiding(box: Node) -> void:
+	var room := get_parent()
+	if room != null and room.has_method("box_taken") and room.box_taken(box):
+		return   # one player per box
 	roll_left = 0.0
 	camera.rotation.x = 0.0
 	_set_stance(Stance.STAND)
@@ -565,7 +568,11 @@ func set_hidden_visual(h: bool) -> void:
 	if rig == null:
 		body_mesh.scale = Vector3.ONE
 		body_mesh.position.y = 0.9
-	body_mesh.visible = not h
+	if rig != null:
+		rig.set_boxed(h)   # the others see him squeezed into the box, looking around
+		body_mesh.visible = true
+	else:
+		body_mesh.visible = not h
 	head.position.y = HidingBoxScript.PEEK_HEIGHT if h else HEAD_HEIGHT   # the Handlers' feed camera sits low in the box too
 
 # for the Handlers' copy: crouching, rolling and lying on the floor lower the feed camera and the body
@@ -744,6 +751,9 @@ func rock_hit(rock_dir: Vector3) -> bool:
 	if away.length() < 0.01:
 		away = -global_transform.basis.z
 	_start_stumble(away.normalized())
+	if rig != null:
+		knock = Vector3.ZERO   # his spot follows the flying body instead of being pushed separately
+		rig.throw(away)
 	return true
 
 # Knocked out: his spot (what he will stand up on) follows his HEAD, so he gets up where his head is. (The pieces are simulated in world space:
@@ -774,7 +784,10 @@ func _apply_ko_camera() -> void:
 		return
 	var hx: Transform3D = (rig.parts["Head"] as Node3D).global_transform
 	var ko := Transform3D(hx.basis.orthonormalized() * Basis(Vector3.UP, PI), hx * KO_EYE)   # (the face looks along the head's +Z, a camera looks along -Z)
-	camera.global_transform = camera.global_transform.interpolate_with(ko, w)
+	# Move the PIVOT, never the camera itself: the pivot is set fresh every frame, so nothing of the fallen view is left behind
+	# when he is up again (written onto the camera, the sideways tilt stayed there for good).
+	var view := cam_pivot.global_transform * camera.transform
+	cam_pivot.global_transform = view.interpolate_with(ko, w) * camera.transform.affine_inverse()
 
 func _update_stance_visual(delta: float) -> void:
 	if stance == Stance.STUMBLE:
@@ -826,10 +839,10 @@ func _physics_process(delta: float) -> void:
 
 	var input_dir := Vector2.ZERO
 	if not input_locked:
-		if Input.is_physical_key_pressed(KEY_W): input_dir.y -= 1
-		if Input.is_physical_key_pressed(KEY_S): input_dir.y += 1
-		if Input.is_physical_key_pressed(KEY_A): input_dir.x -= 1
-		if Input.is_physical_key_pressed(KEY_D): input_dir.x += 1
+		if Keys.down("forward"): input_dir.y -= 1
+		if Keys.down("back_move"): input_dir.y += 1
+		if Keys.down("left"): input_dir.x -= 1
+		if Keys.down("right"): input_dir.x += 1
 
 	if phone != null and phone.captures_keys():
 		input_dir = Vector2.ZERO   # typing in the chat / playing a game
@@ -839,9 +852,9 @@ func _physics_process(delta: float) -> void:
 	var moving := input_dir != Vector2.ZERO
 	if moving:
 		move_dir = direction
-	var crouch_held := not input_locked and (Input.is_physical_key_pressed(KEY_C) or Input.is_physical_key_pressed(KEY_CTRL))
+	var crouch_held := not input_locked and Keys.down("crouch")
 	_set_stance(Stance.CROUCH if crouch_held else Stance.STAND)
-	var want_sprint := moving and not exhausted and stamina > 0.0 and not crouch_held and Input.is_physical_key_pressed(KEY_SHIFT)
+	var want_sprint := moving and not exhausted and stamina > 0.0 and not crouch_held and Keys.down("sprint")
 	_set_sprinting(want_sprint)
 	var speed := SPEED * (CROUCH_SPEED_FACTOR if crouch_held else 1.0)
 	if sprinting:

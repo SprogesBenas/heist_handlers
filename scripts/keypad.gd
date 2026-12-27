@@ -143,7 +143,7 @@ func _input(event: InputEvent) -> void:
 		return
 	get_viewport().set_input_as_handled()
 	var k: int = event.physical_keycode
-	if k == KEY_ESCAPE:
+	if Keys.is_back(event, true):
 		close()
 	elif lock_time > 0.0:
 		return

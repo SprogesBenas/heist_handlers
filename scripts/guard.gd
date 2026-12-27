@@ -165,6 +165,16 @@ func arrest(box_pos: Vector3) -> void:
 	pause_timer = 0.0
 	path = _bfs(_cell_of(global_position), _cell_of(box_pos))
 
+# The rock throws him: his spot follows his body, so he gets up where he landed (never into a wall or a hiding box).
+func _follow_ragdoll(delta: float) -> void:
+	if rig == null or not rig.ragdoll:
+		return
+	var to: Vector3 = rig.down_spot()
+	var next := global_position.lerp(Vector3(to.x, global_position.y, to.z), minf(delta * 12.0, 1.0))
+	var cell := _cell_of(next)
+	if building.MAP[cell.y][cell.x] != "#" and not building.blocked_cells.has(cell):
+		global_position = next
+
 # ---------- update ----------
 func _process(delta: float) -> void:
 	if authority:
@@ -178,14 +188,20 @@ func _process(delta: float) -> void:
 		global_position = global_position.lerp(net_pos, t)
 		rotation.y = lerp_angle(rotation.y, net_yaw, t)
 	if rig != null:
-		rig.set_mode(int(state) if authority else net_state)   # (the animations follow what he is doing)
+		var m := int(state) if authority else net_state
+		if m == State.KNOCKED and rig.mode != GuardRig.Mode.KNOCKED and building != null:
+			rig.throw_dir = global_position - (building.runner_pos as Vector3)   # thrown away from whoever threw the rock
+		rig.set_mode(m)   # (the animations follow what he is doing)
 
 func _physics_process(delta: float) -> void:
-	if not authority or building == null or building.won or building.prepping:
-		return   # (and nothing moves before the elevator doors open)
+	if not authority or building == null or building.won:
+		return
+	# Before the elevator doors open he already walks his patrol (so Eyes can learn the pattern), but he can't see or hear anyone yet.
+	var calm: bool = building.prepping
 
 	if state == State.KNOCKED:   # lying on the floor: no seeing, no hearing, no moving
 		knock_timer -= delta
+		_follow_ragdoll(delta)
 		if knock_timer <= 0.0:
 			state = State.PATROL
 			suspicion = 0.0
@@ -204,7 +220,7 @@ func _physics_process(delta: float) -> void:
 
 	var rp: Vector3 = building.runner_pos
 	var light: bool = building.runner_light
-	var vis := _visibility(rp, light)
+	var vis := 0.0 if calm else _visibility(rp, light)
 	if vis > 0.0:
 		# faster when the Runner is close, and up to 2x faster as the alarm rises
 		var alarm_mult: float = 1.0 + building.alarm_fraction()
@@ -215,7 +231,8 @@ func _physics_process(delta: float) -> void:
 		suspicion = maxf(suspicion - delta / SUSPICION_DECAY, 0.0)
 		lost_time += delta
 
-	_listen_for_sprint(delta, rp)
+	if not calm:
+		_listen_for_sprint(delta, rp)
 
 	var speed := _speed()
 	match state:

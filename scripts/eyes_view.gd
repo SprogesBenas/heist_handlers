@@ -107,7 +107,9 @@ func setup(cam_system: Node) -> void:
 		tiles.append({"sub": sub, "cam": cam, "aim": aim_label, "frame": frame, "rect": rect, "mat": mat, "label": label, "status": status,
 				"bar": bar, "flash": flash, "timer": float(i) / n / TILE_FPS})
 
-	hint.text = "click or 1-%d: select camera     arrows: aim     F: freeze     S: swap to recorded feed     I: infrared scan (lasers, tripwires)" % n
+	Keys.live(hint, func():
+		var pick := Keys.group(range(1, n + 1).map(func(i): return "cam%d" % i), "1-%d" % n)
+		return "click or %s: select camera     %s: aim     %s: freeze     %s: swap to recorded feed     %s: infrared scan (lasers, tripwires)" % [pick, Keys.group(["aim_left", "aim_right", "aim_up", "aim_down"], "arrows"), Keys.label("freeze"), Keys.label("swap"), Keys.label("infrared")])
 	hint.add_theme_font_size_override("font_size", 22)
 	hint.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 	hint.offset_top = -36.0
@@ -148,16 +150,15 @@ func _on_mode_changed(i: int, m: int) -> void:
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
-		match event.physical_keycode:
-			KEY_1: selected = 0
-			KEY_2: selected = 1
-			KEY_3: selected = 2
-			KEY_4: selected = 3
-			KEY_5: selected = 4
-			KEY_6: selected = 5
-			KEY_F: cs.request_tool(selected, 1)
-			KEY_S: cs.request_tool(selected, 2)
-			KEY_I: ir_cam = -1 if ir_cam == selected else selected
+		for n in 6:
+			if Keys.pressed(event, "cam%d" % (n + 1)):
+				selected = n
+		if Keys.pressed(event, "freeze"):
+			cs.request_tool(selected, 1)
+		elif Keys.pressed(event, "swap"):
+			cs.request_tool(selected, 2)
+		elif Keys.pressed(event, "infrared"):
+			ir_cam = -1 if ir_cam == selected else selected
 		selected = clampi(selected, 0, tiles.size() - 1)
 
 func _process(delta: float) -> void:
@@ -222,8 +223,8 @@ func _on_tile_input(event: InputEvent, index: int) -> void:
 
 # arrow keys turn the selected camera: left/right = sideways, up/down = tilt
 func _aim_input(delta: float) -> void:
-	var dp := int(Input.is_physical_key_pressed(KEY_RIGHT)) - int(Input.is_physical_key_pressed(KEY_LEFT))
-	var dt := int(Input.is_physical_key_pressed(KEY_UP)) - int(Input.is_physical_key_pressed(KEY_DOWN))
+	var dp := int(Keys.down("aim_right")) - int(Keys.down("aim_left"))
+	var dt := int(Keys.down("aim_up")) - int(Keys.down("aim_down"))
 	if dp == 0 and dt == 0:
 		aim_timer = 0.0
 		return
