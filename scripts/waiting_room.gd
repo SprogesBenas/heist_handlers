@@ -22,6 +22,10 @@ const PlayerScene := preload("res://scenes/player.tscn")
 const PlayerScript := preload("res://scripts/player.gd")
 const HidingBoxScript := preload("res://scripts/hiding_box.gd")
 const SEND_INTERVAL := 1.0 / 20.0    # how often your position is sent to the others
+const KeyPrompts := preload("res://scripts/key_prompts.gd")
+const Prox := preload("res://scripts/proximity.gd")
+const StashScript := preload("res://scripts/lobby_stash.gd")
+var stash: Node3D      # the box with the bought things
 const NAME_HEIGHT := 1.5             # name tag height above an avatar's feet (the character model is about 1.1 m tall)
 const START_POS := Vector3(-1.5, 0.0, -ROOM_D / 2.0 + 1.8)   # the red start pedestal, near the back wall
 const ROLES_POS := Vector3(1.5, 0.0, -ROOM_D / 2.0 + 1.8)    # the blue roles pedestal
@@ -41,6 +45,7 @@ const ROCK_SPEED := 18.0             # m/s
 const ROCK_GRAVITY := 5.0            # a little arc
 const ROCK_LIFE := 4.0               # seconds a rock flies at most
 const ROCK_SIZE := 0.12              # radius of the rock (metres)
+const ROCK_BOUNCE := 0.2        # how much speed a rock keeps after bouncing off somebody
 const ROCK_HIT_RADIUS := 0.6         # how close to the middle of your body (the head is big) a rock has to pass to hit you
 const ROLE_COLORS := {
 	"Runner": Color(1.0, 0.55, 0.15), "Handler": Color(0.35, 0.6, 1.0), "Navigator": Color(0.35, 0.6, 1.0), "Eyes": Color(0.3, 0.9, 0.45),
@@ -230,6 +235,12 @@ func _build_boxes() -> void:
 	tag.layers = TAG_LAYER
 	add_child(tag)
 
+# proximity voice: the others are heard from where they stand
+func _voice_at(id: int) -> Variant:
+	if not remote.has(id):
+		return null
+	return (remote[id]["node"] as Node3D).global_position + Vector3(0, Prox.HEAD_UP, 0)
+
 # ---------- the local player ----------
 # player.gd does all the moving. It calls the three set_runner_* functions below on its parent (that's us here, the
 # building in a heist), which is how we find out about sprinting, crouching, rolling and hiding.
@@ -242,6 +253,12 @@ func _build_local_player() -> void:
 	me.flashlight.visible = false   # no flashlight in the waiting room (F still turns it on)
 	me.camera.cull_mask |= TAG_LAYER   # (name tags and signs)
 	me.camera.make_current()
+	stash = StashScript.new()
+	add_child(stash)
+	stash.setup(self)
+	var voice := get_node_or_null("/root/Net/Voice")
+	if voice != null:
+		voice.placer = _voice_at
 	# your own body is hidden from your own eyes (layer 3) and the player switches its animation off: here the mirror needs it
 	if me.rig != null:
 		me.rig.set_process(true)
@@ -260,6 +277,20 @@ func set_runner_hidden(h: bool) -> void:
 	my_hidden = h
 
 func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.pressed:
+		if wardrobe_open or my_stance == 3 or me == null or me.input_locked or Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+			return
+		if event.button_index == MOUSE_BUTTON_RIGHT:
+			if not stash.put_back():
+				_try_throw_rock()
+		elif event.button_index == MOUSE_BUTTON_LEFT:
+			if stash.click():
+				pass
+			elif _near_wardrobe() and me.hiding_box == null and not starting:
+				_open_wardrobe()
+			else:
+				_try_press_button()
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		if wardrobe_open:
 			if Keys.pressed(event, "interact") or Keys.is_back(event):
@@ -341,15 +372,15 @@ func _update_prompt() -> void:
 	elif my_stance == 3:
 		prompt.text = "You are knocked out!"
 	elif near == "" and _near_wardrobe() and me.hiding_box == null:
-		prompt.text = "Press %s to open the wardrobe" % Keys.label("interact")
+		prompt.text = "Click to open the wardrobe"
 	elif near == "":
 		prompt.text = ""
 	elif not multiplayer.is_server():
 		prompt.text = "Only the host can press this button"
 	elif near == "start":
-		prompt.text = "Press %s to start the game" % Keys.label("interact")
+		prompt.text = "Click to start the game"
 	else:
-		prompt.text = "Press %s to assign random roles" % Keys.label("interact")
+		prompt.text = "Click to assign random roles"
 
 func _try_press_button() -> void:
 	# the host check is only for show: Net.assign_roles() and Net.start_heist() refuse to do anything on a client
@@ -688,7 +719,7 @@ func _build_style_corner() -> void:
 	patch.position = Vector3(w.x - 0.32, 1.5, fz + 0.03)
 	add_child(patch)
 	var tag := Label3D.new()
-	Keys.live(tag, func(): return "WARDROBE\n(press %s)" % Keys.label("interact"))
+	Keys.live(tag, func(): return "WARDROBE\n(click)")
 	tag.font_size = 48
 	tag.pixel_size = 0.006
 	tag.modulate = Color(0.2, 0.18, 0.16)
@@ -1028,6 +1059,8 @@ func _build_hud() -> void:
 	rock_label.offset_bottom = -20.0
 	rock_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(rock_label)
+	KeyPrompts.skin(prompt)
+	KeyPrompts.skin(rock_label)
 
 	_build_wardrobe_panel(layer)
 
@@ -1081,7 +1114,7 @@ func _update_rock_label() -> void:
 	if rock_label == null:
 		return
 	var left := rock_ready_at - Time.get_ticks_msec() / 1000.0
-	rock_label.text = "%s: throw a rock" % Keys.label("rock") if left <= 0.0 else "Rock ready in %.1f s" % left
+	rock_label.text = "Right click: throw a rock" if left <= 0.0 else "Rock ready in %.1f s" % left
 	rock_label.modulate = Color(1, 1, 1, 0.7 if left <= 0.0 else 0.45)
 
 func _try_throw_rock() -> void:
@@ -1149,12 +1182,18 @@ func _update_rocks(delta: float) -> void:
 		var to := from + vel * delta
 		var dead: bool = float(r["life"]) <= 0.0
 		# did it hit ME? (only my own machine decides that; a rock never hits whoever threw it)
-		if not dead and int(r["owner"]) != my_id and not my_hidden and _rock_passes_me(from, to):
-			if me.rock_hit(vel):   # (false if I am already down: the rock is used up and the fall time is not extended)
+		var bounced := false
+		r["skip"] = float(r.get("skip", 0.0)) - delta   # (just bounced off somebody: leave him alone for a moment)
+		if not dead and r["skip"] <= 0.0 and int(r["owner"]) != my_id and not my_hidden and _rock_passes_me(from, to):
+			if me.rock_hit(vel):   # (false if I am already down: the fall time is not extended)
 				_tell_thrown(vel)   # so the others see me fly the same way
-			dead = true
+			var away := from - Vector3(me.global_position.x, from.y, me.global_position.z)
+			r["vel"] = vel.bounce(away.normalized()) * ROCK_BOUNCE if away.length() > 0.001 else -vel * ROCK_BOUNCE
+			r["skip"] = 0.3
+			to = from
+			bounced = true
 		# walls, furniture and the other players' bodies stop it
-		if not dead and space != null:
+		if not dead and not bounced and space != null:
 			var q := PhysicsRayQueryParameters3D.create(from, to, 1 | (1 << (AVATAR_LAYER - 1)))
 			var ex: Array[RID] = [me.get_rid()]
 			if remote.has(int(r["owner"])) and is_instance_valid(remote[int(r["owner"])]["proxy"]):
@@ -1163,7 +1202,12 @@ func _update_rocks(delta: float) -> void:
 			var hit := space.intersect_ray(q)
 			if not hit.is_empty():
 				to = hit["position"]
-				dead = true
+				if (hit["collider"] as CollisionObject3D).collision_layer == AVATAR_LAYER:   # off a player
+					var n: Vector3 = hit["normal"]
+					r["vel"] = vel.bounce(n.normalized()) * ROCK_BOUNCE
+					to += n * ROCK_SIZE
+				else:
+					dead = true
 		node.global_position = to
 		if dead:
 			node.queue_free()

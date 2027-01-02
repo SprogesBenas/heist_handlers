@@ -22,7 +22,10 @@ var _settings_page: Control
 var _settings_scroll: Control
 var _capturing := ""          # the action that is waiting for a key
 var _key_buttons := {}        # action -> its button on the Keybinds tab
-var _general_tab: Control
+var _players_panel: PanelContainer
+var _settings_header: VBoxContainer   # title and tabs: stays put while the page under it scrolls
+var _tab_pages := {}          # tab name -> its page
+var _tab_buttons := {}
 var _keys_tab: Control
 var _prev_mouse := Input.MOUSE_MODE_VISIBLE
 var _scene_when_opened: Node
@@ -115,8 +118,10 @@ func _close(give_mouse_back: bool) -> void:
 func _show_page(page: Control) -> void:
 	_main_page.visible = page == _main_page
 	_settings_scroll.visible = page == _settings_page
+	_settings_header.visible = page == _settings_page
+	_players_panel.visible = page == _settings_page
 	if page == _settings_page:
-		_settings_scroll.custom_minimum_size.y = minf(720.0, get_viewport().get_visible_rect().size.y * 0.8)
+		_settings_scroll.custom_minimum_size.y = minf(600.0, get_viewport().get_visible_rect().size.y * 0.8 - 130.0)
 		_sync_voice_slider()
 		_refresh_devices()
 		_refresh_players()
@@ -150,7 +155,32 @@ func _build() -> void:
 	sb.border_color = UITheme.ORANGE
 	sb.set_border_width_all(3)
 	panel.add_theme_stylebox_override("panel", sb)
-	center.add_child(panel)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 18)
+	center.add_child(row)
+	row.add_child(panel)
+	_players_panel = PanelContainer.new()
+	var psb := sb.duplicate() as StyleBoxFlat
+	psb.set_content_margin_all(20)
+	psb.set_border_width_all(5)
+	_players_panel.add_theme_stylebox_override("panel", psb)
+	_players_panel.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_players_panel.custom_minimum_size = Vector2(340, 0)
+	row.add_child(_players_panel)
+	var side := VBoxContainer.new()
+	side.add_theme_constant_override("separation", 10)
+	_players_panel.add_child(side)
+	var head := _title("Player volumes")
+	head.add_theme_font_size_override("font_size", 26)
+	side.add_child(head)
+	var note := Label.new()
+	note.text = "Only changes what YOU hear."
+	note.add_theme_font_size_override("font_size", 14)
+	note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	side.add_child(note)
+	_players_box = VBoxContainer.new()
+	_players_box.add_theme_constant_override("separation", 10)
+	side.add_child(_players_box)
 	var holder := VBoxContainer.new()
 	panel.add_child(holder)
 	_main_page = _build_main_page()
@@ -162,6 +192,7 @@ func _build() -> void:
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.add_child(_settings_page)
 	_settings_page.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	holder.add_child(_settings_header)
 	holder.add_child(scroll)
 	_settings_scroll = scroll
 
@@ -241,19 +272,27 @@ func _check(value: bool, text: String, cb: Callable) -> CheckBox:
 func _build_settings_page() -> Control:
 	var page := VBoxContainer.new()
 	page.add_theme_constant_override("separation", 12)
-	page.add_child(_title("Settings"))
+	_settings_header = VBoxContainer.new()
+	_settings_header.add_theme_constant_override("separation", 12)
+	_settings_header.add_child(_title("Settings"))
 	var tabs := HBoxContainer.new()
 	tabs.alignment = BoxContainer.ALIGNMENT_CENTER
 	tabs.add_theme_constant_override("separation", 8)
-	for t in ["General", "Keybinds"]:
+	for t in ["Video", "Audio", "Game", "Keybinds"]:
 		var tab := _button(t, _show_tab.bind(t))
-		tab.custom_minimum_size = Vector2(190, 40)
+		tab.custom_minimum_size = Vector2(142, 40)
+		tab.toggle_mode = true
 		tabs.add_child(tab)
-	page.add_child(tabs)
-	var v := VBoxContainer.new()
-	v.add_theme_constant_override("separation", 12)
-
-	v.add_child(_heading("Sound"))
+		_tab_buttons[t] = tab
+	_settings_header.add_child(tabs)
+	_settings_header.add_child(HSeparator.new())
+	var v: VBoxContainer
+	var pages := {}
+	for t in ["Video", "Audio", "Game"]:
+		var box := VBoxContainer.new()
+		box.add_theme_constant_override("separation", 12)
+		pages[t] = box
+	v = pages["Audio"]
 	v.add_child(_row("Master volume", _slider(GameSettings.master_volume, 1.0, func(x: float):
 		GameSettings.master_volume = x
 		GameSettings.apply())))
@@ -286,12 +325,7 @@ func _build_settings_page() -> Control:
 		if voice != null:
 			voice.set_output_device(_out_opt.get_item_text(i)))
 	v.add_child(_row("Speakers / headphones", _out_opt))
-	v.add_child(_heading("Each player's volume (only changes what YOU hear)"))
-	_players_box = VBoxContainer.new()
-	_players_box.add_theme_constant_override("separation", 6)
-	v.add_child(_players_box)
-
-	v.add_child(_heading("Video"))
+	v = pages["Video"]
 	v.add_child(_row("Fullscreen", _check(GameSettings.fullscreen, "On", func(on: bool):
 		GameSettings.fullscreen = on
 		GameSettings.apply())))
@@ -326,7 +360,7 @@ func _build_settings_page() -> Control:
 		GameSettings.apply())
 	v.add_child(_row("Anti-aliasing", aa))
 
-	v.add_child(_heading("Camera"))
+	v = pages["Game"]
 	var wob := _check(GameSettings.camera_wobble, "On", func(on: bool): GameSettings.camera_wobble = on)
 	wob.tooltip_text = "On: the view follows the movements of the head (bobbing, nodding, swaying).\nOff: the view only follows where you look. Turn it off if it makes you dizzy."
 	v.add_child(_row("Camera wobble", wob))
@@ -336,19 +370,22 @@ func _build_settings_page() -> Control:
 	hint.modulate = Color(1, 1, 1, 0.6)
 	v.add_child(hint)
 
-	_general_tab = v
-	page.add_child(v)
+	for t in pages:
+		_tab_pages[t] = pages[t]
+		page.add_child(pages[t])
 	_keys_tab = _build_keys_tab()
-	_keys_tab.visible = false
+	_tab_pages["Keybinds"] = _keys_tab
 	page.add_child(_keys_tab)
+	_show_tab.call_deferred("Video")
 	page.add_child(_button("Back", func(): _close(true) if _settings_only else _show_page(_main_page)))
 	return page
 
 func _show_tab(tab: String) -> void:
 	_capturing = ""
 	_refresh_keys()
-	_general_tab.visible = tab == "General"
-	_keys_tab.visible = tab == "Keybinds"
+	for t in _tab_pages:
+		(_tab_pages[t] as Control).visible = t == tab
+		(_tab_buttons[t] as Button).set_pressed_no_signal(t == tab)
 	(_settings_scroll as ScrollContainer).scroll_vertical = 0
 
 func _build_keys_tab() -> Control:
@@ -442,7 +479,14 @@ func _refresh_players() -> void:
 		var cur := float(voice.player_volumes.get(pname, 1.0))
 		var box := _slider(cur, 2.0, func(x: float): voice.set_player_volume(id, pname, x))
 		(box.get_child(0) as HSlider).drag_ended.connect(func(_c: bool): voice.save_audio_settings())
-		_players_box.add_child(_row(title, box))
+		var entry := VBoxContainer.new()
+		var who := Label.new()
+		who.text = title
+		who.add_theme_font_size_override("font_size", 20)
+		entry.add_child(who)
+		(box.get_child(0) as Control).custom_minimum_size = Vector2(230, 28)
+		entry.add_child(box)
+		_players_box.add_child(entry)
 	if not any:
 		var none := Label.new()
 		none.text = "No other players are connected."

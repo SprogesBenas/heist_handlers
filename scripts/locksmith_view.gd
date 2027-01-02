@@ -1,11 +1,16 @@
 extends CanvasLayer
 
+const DocView := preload("res://scripts/doc_view.gd")
+
 var data
 var list_box := VBoxContainer.new()
 var window := PanelContainer.new()
 var app_title := Label.new()
 var reader_title := Label.new()
 var reader_body := Label.new()
+var reader_box := VBoxContainer.new()
+var reader_scroll: ScrollContainer
+var shown: Control      # the file being looked at, drawn by doc_view.gd
 var current_app := ""
 var search := LineEdit.new()
 var token := 0
@@ -58,7 +63,7 @@ func setup(d) -> void:
 		head.add_child(name_label)
 		row.add_child(head)
 		var note := LineEdit.new()
-		note.placeholder_text = "code so far, e.g. 4 _ _ 8   worn keys: ..."
+		note.placeholder_text = "the code, when you find it"
 		_share_note(note)
 		note.add_theme_font_size_override("font_size", 18)
 		note.custom_minimum_size = Vector2(390, 0)
@@ -133,7 +138,10 @@ func setup(d) -> void:
 	reader_body.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	reader_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	reader_body.custom_minimum_size = Vector2(300, 0)
-	rscroll.add_child(reader_body)
+	reader_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	rscroll.add_child(reader_box)
+	reader_box.add_child(reader_body)
+	reader_scroll = rscroll
 
 func _open_app(app_id: String, app_name: String) -> void:
 	current_app = app_id
@@ -142,7 +150,7 @@ func _open_app(app_id: String, app_name: String) -> void:
 	window.visible = true
 	app_title.text = app_name
 	reader_title.text = ""
-	reader_body.text = "Pick a file."
+	_show_text("Pick a file.")
 	_rebuild_list()
 
 func _on_search_changed(_text: String) -> void:
@@ -194,13 +202,22 @@ func _open_doc(doc: Dictionary) -> void:
 	token += 1
 	var my_token := token
 	reader_title.text = doc["title"]
-	reader_body.text = "Opening..."
+	_show_text("Opening...")
 	await get_tree().create_timer(doc["delay"]).timeout
 	if my_token != token or not is_inside_tree():
 		return   # he clicked something else while this one was loading
-	reader_body.text = doc["body"]
+	reader_body.visible = false
+	shown = DocView.build(doc)
+	reader_box.add_child(shown)
 	doc["read"] = true
 	_rebuild_list()
+
+func _show_text(text: String) -> void:
+	if is_instance_valid(shown):
+		shown.queue_free()
+	reader_scroll.scroll_vertical = 0
+	reader_body.text = text
+	reader_body.visible = true
 
 # ---------- the notes under the doors are shared: the computer is used by whoever sits down ----------
 var _notes: Array = []   # the note fields, in door order (the same on every machine)

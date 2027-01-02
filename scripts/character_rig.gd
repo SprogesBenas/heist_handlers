@@ -116,6 +116,7 @@ var prev_dt := 1.0 / 60.0
 var _acc := 0.0
 var _rest_time := 0.0
 var asleep := false
+var stands_alone := false         # true = this rig IS his spot (handler_room.gd); false = its parent node is
 var owner_moves_node := false     # set by Player: THIS machine moves the character's spot (the others only receive it)
 var knock_impulse := Vector3.ZERO # set by Player just before a fall: the speed the pieces are thrown with (world space)
 var throw_dir := Vector3.ZERO     # a rock hit him: the direction he is thrown (waits here until the fall starts)
@@ -651,9 +652,7 @@ func _collide_world(b: Dictionary, iinv: Basis) -> void:
 	params.transform = Transform3D(rot, b["pos"])
 	params.collision_mask = WORLD_MASK
 	params.margin = 0.0
-	var par := get_parent()
-	if par is CollisionObject3D:
-		params.exclude = [(par as CollisionObject3D).get_rid()]
+	params.exclude = _not_walls()
 	var res := space.collide_shape(params, 24)
 	if res.size() < 2:
 		return
@@ -733,7 +732,7 @@ func _kick_check() -> void:
 	if not is_inside_tree():
 		return
 	var par := get_parent()
-	var my_pos := (par as Node3D).global_position if par is Node3D else global_position
+	var my_pos := _spot()
 	for k in get_tree().get_nodes_in_group("kickers"):
 		if k == par or not (k is Node3D) or not (k as Node3D).is_inside_tree():
 			continue
@@ -788,12 +787,18 @@ func kick_piece(n: String, velocity: Vector3, strength: float) -> void:
 	asleep = false
 	_rest_time = 0.0
 
+# the character's spot in the world
+func _spot() -> Vector3:
+	if not stands_alone and get_parent() is Node3D:
+		return (get_parent() as Node3D).global_position
+	return global_position
+
 # where the head is, sideways, compared to the character's spot (world space)
 func head_offset_world() -> Vector3:
 	if not ragdoll or not rb.has("Head"):
 		return Vector3.ZERO
 	var h: Vector3 = rb["Head"]["pos"]
-	var gp := (get_parent() as Node3D).global_position if get_parent() is Node3D else global_position
+	var gp := _spot()
 	return Vector3(h.x - gp.x, 0.0, h.z - gp.z)
 
 func _ragdoll_apply() -> void:
@@ -1081,9 +1086,7 @@ func _solve_push(local_pos: Vector3, rot: Basis, start: Vector3) -> Vector3:
 	params.shape = _head_shape
 	params.collision_mask = WORLD_MASK
 	params.margin = 0.0
-	var par := get_parent()
-	if par is CollisionObject3D:
-		params.exclude = [(par as CollisionObject3D).get_rid()]
+	params.exclude = _not_walls()
 	var mx := _model_xf_noshift()
 	var mb := mx.basis.orthonormalized()
 	var hb := mb * rot
@@ -1108,6 +1111,14 @@ func _solve_push(local_pos: Vector3, rot: Basis, start: Vector3) -> Vector3:
 			return push.limit_length(HEAD_PUSH_MAX)
 	return push
 
+# players are not walls: a colleague's head must not slide away from somebody standing against him
+func _not_walls() -> Array[RID]:
+	var out: Array[RID] = []
+	for k in [get_parent()] + get_tree().get_nodes_in_group("kickers"):
+		if k is CollisionObject3D:
+			out.append((k as CollisionObject3D).get_rid())
+	return out
+
 # how deep the head (at local_pos / rot in model space, with the body moved by 'push') is still inside something, in ANY direction.
 # _solve_push only moves the body sideways, so a head that sinks DOWN into a box (looking down next to it) is not seen by it: this is.
 func _leftover(local_pos: Vector3, rot: Basis, push: Vector3) -> float:
@@ -1119,9 +1130,7 @@ func _leftover(local_pos: Vector3, rot: Basis, push: Vector3) -> float:
 	params.shape = _head_shape
 	params.collision_mask = WORLD_MASK
 	params.margin = 0.0
-	var par := get_parent()
-	if par is CollisionObject3D:
-		params.exclude = [(par as CollisionObject3D).get_rid()]
+	params.exclude = _not_walls()
 	var mx := _model_xf_noshift()
 	var mb := mx.basis.orthonormalized()
 	var hb := mb * rot

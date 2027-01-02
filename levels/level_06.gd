@@ -94,14 +94,14 @@ const GUARD_WAYPOINTS := [
 
 # locked: false = a plain door anyone can open (no code, not on the Locksmith's computer)
 const DOORS := {
-	Vector2i(13, 8): {"room": "ACCOUNTING", "color": Color(0.75, 0.20, 0.20), "dir": Vector3(-1, 0, 0), "locked": false},
-	Vector2i(22, 5): {"room": "HR", "color": Color(0.20, 0.40, 0.85), "dir": Vector3(0, 0, 1), "locked": false},
-	Vector2i(17, 16): {"room": "BREAK ROOM", "color": Color(0.20, 0.65, 0.30), "dir": Vector3(1, 0, 0), "locked": false},
-	Vector2i(6, 19): {"room": "EXECUTIVE OFFICE", "color": Color(0.50, 0.25, 0.70), "dir": Vector3(0, 0, 1), "locked": true},
-	Vector2i(23, 28): {"room": "SALES", "color": Color(0.80, 0.75, 0.20), "dir": Vector3(0, 0, -1), "locked": true},
-	Vector2i(19, 23): {"room": "STOREROOM", "color": Color(0.50, 0.50, 0.55), "dir": Vector3(-1, 0, 0), "locked": true},
-	Vector2i(32, 8): {"room": "LEGAL", "color": Color(0.10, 0.65, 0.70), "dir": Vector3(1, 0, 0), "locked": false},
-	Vector2i(32, 25): {"room": "SERVER ROOM", "color": Color(0.90, 0.60, 0.10), "dir": Vector3(1, 0, 0), "locked": true},
+	Vector2i(13, 8): {"room": "ACCOUNTING", "color": Color(0.6, 0.6, 0.62), "dir": Vector3(-1, 0, 0), "locked": false},
+	Vector2i(22, 5): {"room": "HR", "color": Color(0.6, 0.6, 0.62), "dir": Vector3(0, 0, 1), "locked": false},
+	Vector2i(17, 16): {"room": "BREAK ROOM", "color": Color(0.6, 0.6, 0.62), "dir": Vector3(1, 0, 0), "locked": false},
+	Vector2i(6, 19): {"room": "EXECUTIVE OFFICE", "color": Color(0.6, 0.6, 0.62), "dir": Vector3(0, 0, 1), "locked": false},
+	Vector2i(23, 28): {"room": "SALES", "color": Color(0.15, 0.85, 0.25), "dir": Vector3(0, 0, -1), "locked": true, "lock": "green"},
+	Vector2i(19, 23): {"room": "STOREROOM", "color": Color(0.2, 0.5, 1.0), "dir": Vector3(-1, 0, 0), "locked": true, "lock": "blue"},
+	Vector2i(32, 8): {"room": "LEGAL", "color": Color(0.6, 0.6, 0.62), "dir": Vector3(1, 0, 0), "locked": false},
+	Vector2i(32, 25): {"room": "SERVER ROOM", "color": Color(0.6, 0.6, 0.62), "dir": Vector3(1, 0, 0), "locked": false},
 }
 
 # ======================================================================
@@ -218,3 +218,14 @@ const DECOYS := {
 		["Press release", "PRESS RELEASE\n\nWe are proud to announce a new coffee machine on the second floor."],
 	],
 }
+
+# ---------- laser gates, keycards and room cameras ----------
+# GATES: a wall of red beams across a corridor. "pos" is in cells, axis 0 = the beam runs east-west, len in metres.
+const GATES := [
+	{"pos": Vector2(15.5, 5.5), "axis": 0, "len": 6.0},
+	{"pos": Vector2(30.5, 15.5), "axis": 0, "len": 6.0},
+]
+# CARDS: lock colour -> the cell its keycard lies in. A card opens every door of its colour.
+const CARDS := {"green": Vector2i(42, 21), "blue": Vector2i(42, 13)}
+# cameras inside rooms (numbered after the corridor cameras)
+const ROOM_CAMS := [{"cell": Vector2i(43, 20), "facing": "SW"}, {"cell": Vector2i(43, 14), "facing": "NW"}, {"cell": Vector2i(27, 12), "facing": "NW"}]

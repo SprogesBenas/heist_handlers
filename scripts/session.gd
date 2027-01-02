@@ -9,6 +9,8 @@ extends RefCounted
 # The state is a plain Dictionary (Net.session) so it can be sent to everybody in one RPC. Every function here is static.
 # ALL the numbers of this phase are in this file: prices, earnings, what an item does, how fast the difficulty rises.
 
+const Items := preload("res://scripts/items.gd")
+const START_MONEY := 0              # money of a new team (raise it to try the shop)
 const DIFFICULTY_STEPS_MAX := 3     # the difficulty stops rising after this many heists
 
 # ----- earnings -----
@@ -56,7 +58,7 @@ const MIC_DB_PER_TIER := 3.0
 const BODYCAM_BASE_QUALITY := 0      # feed quality level with the stock bodycam (0 = worst, 3 = best)
 
 static func new_state() -> Dictionary:
-	return {"active": true, "heist": 0, "money": 0, "total_earned": 0, "total_spent": 0, "gear": {"bodycam": 0, "cables": 0, "mic": 0, "cooling": 0},
+	return {"active": true, "heist": 0, "money": START_MONEY, "stash": [], "hands": {}, "total_earned": 0, "total_spent": 0, "gear": {"bodycam": 0, "cables": 0, "mic": 0, "cooling": 0},
 		"settled": -1, "last_earn": 0, "last_won": false, "history": []}
 
 static func is_active(s: Dictionary) -> bool:
@@ -197,3 +199,59 @@ static func result_text(s: Dictionary) -> String:
 	if is_settled(s):
 		t += "   Earned: $%d   Team money: $%d" % [int(s["last_earn"]), int(s["money"])]
 	return t
+
+# ----- items (items.gd): the team's "stash" (waiting room box, no limit) and each player's three slots ("hands") -----
+static func stash(s: Dictionary) -> Array:
+	return s.get("stash", [])
+
+static func hands(s: Dictionary, id: int) -> Array:
+	return (s.get("hands", {}) as Dictionary).get(id, ["", "", ""])
+
+static func buy_item(s: Dictionary, item: String) -> Dictionary:
+	var it := Items.get_item(item)
+	if it.is_empty() or int(s.get("money", 0)) < int(it["price"]):
+		return s
+	var n := s.duplicate(true)
+	n["money"] = int(n["money"]) - int(it["price"])
+	n["total_spent"] = int(n["total_spent"]) + int(it["price"])
+	n["stash"].append(item)
+	return n
+
+static func take(s: Dictionary, id: int, item: String) -> Dictionary:
+	var slot := hands(s, id).find("")
+	if slot < 0 or not stash(s).has(item):
+		return s
+	var n := s.duplicate(true)
+	n["stash"].erase(item)
+	var h: Array = hands(n, id).duplicate()
+	h[slot] = item
+	n["hands"][id] = h
+	return n
+
+# empties a slot; back = the thing returns to the stash, otherwise it was used up
+static func empty_slot(s: Dictionary, id: int, slot: int, back: bool) -> Dictionary:
+	if slot < 0 or slot >= Items.BAG_SIZE or hands(s, id)[slot] == "":
+		return s
+	var n := s.duplicate(true)
+	var h: Array = hands(n, id).duplicate()
+	if back:
+		n["stash"].append(h[slot])
+	h[slot] = ""
+	n["hands"][id] = h
+	return n
+
+# nothing that was not used gets lost
+static func return_all(s: Dictionary) -> Dictionary:
+	var n := s.duplicate(true)
+	for id in n.get("hands", {}):
+		for item in n["hands"][id]:
+			if item != "":
+				n["stash"].append(item)
+	n["hands"] = {}
+	return n
+
+# caught: what he carried is gone
+static func lose(s: Dictionary, id: int) -> Dictionary:
+	var n := s.duplicate(true)
+	(n.get("hands", {}) as Dictionary).erase(id)
+	return n

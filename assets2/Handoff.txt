@@ -1,7 +1,7 @@
 ==============================================================================
 HEIST HANDLERS: LIVING HANDOFF FILE
 ==============================================================================
-Last updated: 2026-12-26 (NEW LEVELS 2-7; before: LOADING SCREEN; before: KNOCKED-OUT PHYSICS REWRITTEN IN WORLD SPACE, PER-PIECE KICKS, CAMERA FIX; before: KNOCKED-OUT BODY IS KICKABLE, HEAD CAMERA, GET UP AT THE HEAD; before: OFFICE LOOK FOR THE HEIST BUILDINGS + MENU CHARACTER FURTHER RIGHT; before: MAIN MENU REDESIGN: 3D OFFICE + EDIT MODE + DEBUG MODE; before: BRIGHT MENUS; before: NEW MAIN MENU + 6-CHARACTER STEAM LOBBY CODE; before: HEAD TILT FOLLOWS THE LOOK NEAR OBJECTS; before: HEAD VS BOXES FIX + AUDIO SETTINGS MOVED INTO THE ESC MENU; before: ESC MENU + settings + camera wobble option; before: CAMERA FOLLOW SMOOTHED near boxes; before: CAMERA NOW FOLLOWS THE REAL HEAD; before: CAMERA GLITCH FIX near walls; before: LOBBY ROCKS: G throws a rock at other players; before: HEAD FIX: camera wobbles like the head, higher crouch, head never inside walls; before: FPS FIX for the faces; faces now wrapped onto the round head; mirror shows ONE phone; FACES: customisable face on every character, mouth moves with the voice, red when loud; before: 2026-11-30 waiting room: legend removed, role name tags, style corner with mirror + wardrobe; before: LIVE video call; rocks with Eyes too, faster roll; before: elevator prep room, decoys, shared phone screen, video call, notebook on N, rocks, guards can be knocked out)
+Last updated: 2027-01-01 (LIGHTING AND SHADOWS; before: KEY PICTURE PROMPTS, DOT CROSSHAIR, BOX POOF; before: ITEM STASH BOX, HANDLER ITEMS, SMARTER GUARDS; before: HELD ITEMS VISIBLE + HAND TURNS WITH VIEW, EASIER TILL; before: WALK-IN SHOP WITH SELF CHECKOUT; before: RUNNER ITEMS + INVENTORY, PHONE PHOTOS; before: LOCKSMITH FILES LOOK REAL; before: NEW CAPTCHAS; before: POINT AND CLICK, NEW EYES SCREEN; before: SOFTER BOUNCE, PUSHING FIX, MONITOR OFF/ON + BOOT, HACKER FEED; before: BOUNCING THROWS, KNOCKDOWN TELEPORT FIX, SMOOTH WHITEBOARD HAND; before: PICKUP OUTLINE, MIDDLE-OF-ROOM SPAWN, PROXIMITY VOICE; before: NEW LEVELS 2-7; before: LOADING SCREEN; before: KNOCKED-OUT PHYSICS REWRITTEN IN WORLD SPACE, PER-PIECE KICKS, CAMERA FIX; before: KNOCKED-OUT BODY IS KICKABLE, HEAD CAMERA, GET UP AT THE HEAD; before: OFFICE LOOK FOR THE HEIST BUILDINGS + MENU CHARACTER FURTHER RIGHT; before: MAIN MENU REDESIGN: 3D OFFICE + EDIT MODE + DEBUG MODE; before: BRIGHT MENUS; before: NEW MAIN MENU + 6-CHARACTER STEAM LOBBY CODE; before: HEAD TILT FOLLOWS THE LOOK NEAR OBJECTS; before: HEAD VS BOXES FIX + AUDIO SETTINGS MOVED INTO THE ESC MENU; before: ESC MENU + settings + camera wobble option; before: CAMERA FOLLOW SMOOTHED near boxes; before: CAMERA NOW FOLLOWS THE REAL HEAD; before: CAMERA GLITCH FIX near walls; before: LOBBY ROCKS: G throws a rock at other players; before: HEAD FIX: camera wobbles like the head, higher crouch, head never inside walls; before: FPS FIX for the faces; faces now wrapped onto the round head; mirror shows ONE phone; FACES: customisable face on every character, mouth moves with the voice, red when loud; before: 2026-11-30 waiting room: legend removed, role name tags, style corner with mirror + wardrobe; before: LIVE video call; rocks with Eyes too, faster roll; before: elevator prep room, decoys, shared phone screen, video call, notebook on N, rocks, guards can be knocked out)
 Project state: PHASES 0-10 DONE (phase 10 playtested by the user: works). PHASE 11 FIRST VERSION
 WRITTEN, NOT YET PLAYTESTED. NEXT: the user playtests several heists in a row with 2+ machines; then tune.
 
@@ -209,6 +209,111 @@ separate bedrooms and Handler roles):
   between heists?
 - Tested headless with a host + 2 clients and by screenshot. Not yet played by the user.
 
+GATES / CAMERAS / KEYCARDS (2026-12-27, on the shared-room branch). The "NEXT" list above is now BUILT and
+overrides older text about tripwires, camera suspicion, freeze/swap, worn keys and the Runner's notebook.
+- gates.gd (traps.gd deleted): level const GATES. Off 7 s by Eyes (8 s recharge), off while a guard is near +3 s.
+  A trip = +1 alarm and the nearest guard.
+- cam_system.gd: no spotting. Corridor cameras + level const ROOM_CAMS; Eyes aims (30 deg) and zooms 2x/4x.
+- Locks: DOORS entries have "lock": "green"/"blue". One code per colour (found whole in the Locksmith files),
+  level const CARDS places a keycard (picked up by walking into it). Wrong code: beep, guard within 14 m checks.
+- Rocks only hit guards. Keys: cam1-9, zoom, gate replace freeze/swap/infrared.
+- Tested headless (host + client) and by screenshot. Not yet played. OPEN: goal/cards moving between heists.
+
+Handler room polish (2026-12-27): chairs pushed back; seated colleagues are posed leaning close to their
+screen (handler_room.gd _pose_seated, HEAD_AT_* keeps the head clear of the glass). New whiteboard.gd on the
+front wall: 6 crayons + sponge, drawn from the aim point only, synced. The board clears every heist.
+Tested headless (host + 2 clients) and by screenshot.
+
+Sitting pose and hands (2026-12-28): the user does NOT want arms; characters keep their floating hands, so
+nothing may add arm pieces (whiteboard uses the model's own hand). Seated colleagues lean back when looking
+around and lean in only on a monitor, head following their cursor; feet rest on the seat (short legs).
+
+EVENTS, THROWING, SETTINGS (2026-12-28). Overrides older "events off" notes.
+- Settings tabs Video / Audio / Game / Keybinds, plus an always-visible "Player volumes" panel.
+- sabotage.gd rewritten: mic cable, frozen feed, power (fuse room, right wall), PC overheat (fan), Aunt Linda;
+  Runner flicker (only with flashlight on), nausea (visual swirl + slight zigzag, no inverted controls), sneeze.
+  Max 3 at once. MOM is left out: needs a design from the user for the shared room. DEBUG_KEYS still true.
+- Handlers on foot use player.tscn (same as waiting room/Runner: wobble, crouch, roll, knockdown).
+- carry.gd: pick up / throw / bounce, synced. Handlers: crayons, sponge, fan. Building has an empty instance
+  ("world") so the Runner can throw props later: building.carry.add_item(...). Thrown things knock over
+  walking players and guards.
+
+Fix (2026-12-29): on foot, Handlers couldn't see colleagues or their own hand (character meshes are on a layer
+the walking camera skips; put them on layer 1, as waiting_room.gd does). Settings title + tabs now stay on top.
+
+LIGHTING (2027-01-01, user: less fully lit / childish). scripts/lighting.gd: filmic tonemap, glow, SSAO, warm shadowed
+lamps, dim bluish fill; all numbers there (SHADOWS = false for weak PCs). Forward+ gets a lamp at every ceiling panel;
+other renderers a slanted shadow light. office_style.gd and shop colours muted. FPS on a real PC not checked.
+
+PROMPTS + BOX (2027-01-01). key_prompts.gd draws prompt texts as key caps / mouse pictures (KeyPrompts.skin(label));
+aim_hud.gd = dot crosshair + mouse picture beside clickable things (player.aim_check filters). Item box now in the
+front left corner, vanishes with a poof when opened; lobby items get the white outline.
+
+STASH + GUARDS (2026-12-31, user's requests). Overrides the 3-slot team "bag". Not tested on 2+ machines.
+- session: "stash" (no limit) + "hands" (3 slots per player). Waiting room box (lobby_stash.gd): click to burst, click a
+  thing to take, 1-3 select, click tries it (free), right click puts it back. Unused things go back to the box after a
+  heist; if the Runner is arrested, what he carried is gone.
+- items.gd: "who" = Runner or Handler. New: Sleep Dart; Fix-it Kit, Captcha Skipper, Extra Minutes, Gate Jammer.
+  Handlers use items on their feet (keys 1-3 are monitor keys when seated). held.gd shows them in hands.
+- guard.gd: rocks/props = up after 1.5 s, dart 14 s, each knock-down raises "alert"; searches behind open doors;
+  chase memory (CHASE_*); Runner hides out of sight = guard stops in the room / hall, looks, leaves.
+
+HELD ITEMS + TILL (2026-12-31). Overrides "click scanner while holding" below. Not tested on 2+ machines.
+- Held things and the hand turn with the holder's view (carry.gd). The Runner's selected item shows in his hand and on
+  the Handlers' copy of him (event "hold_item"). Product models: Items.visual().
+- Till: put a thing on the plate (click or throw) = beep; click the tray to pack (tidy rows); throws near either are
+  caught (CATCH in shop.gd). Unscanned things are still spat out of the tray.
+
+WALK-IN SHOP (2026-12-31, user's requests). Replaces the old shop screen. Not tested on 2+ machines.
+- After a heist everybody goes to scenes/shop.tscn automatically (AUTO_SHOP in building.gd). scripts/shop.gd builds it.
+- Shelves (carry.gd items), till: click scanner / drop on it, bagging tray spits out unscanned things, taking a thing out
+  unscans it. Bill with "x#", green/red total. Host pays and leaves by the EXIT door.
+- No returning of bag items any more.
+
+ITEMS + INVENTORY (2026-12-31, user's requests; item choice by the AI, Runner-only is an assumption to confirm).
+- items.gd (5 consumables, all numbers), inventory_hud.gd. Team bag of 3 slots in Net.session["bag"]; bought in the
+  shop (host), used up when used. Keys item1-3 select, left click uses.
+- Empty hands (no item selected) = can pick up throwables in the heist (building.carry). None placed yet: add with
+  building.carry.add_item(...).
+- START_MONEY in session.gd to try the shop without winning.
+- doc_view.gd: narrow phones; surface, angle, colours and props differ per file.
+
+LOCKSMITH LOOK (2026-12-30): scripts/doc_view.gd draws each file as a mail program, a phone on a table (chat, contacts,
+post), a sticky / torn note, a photo print or a website. It reads the plain text of locksmith_data.gd, so new templates
+keep the same shapes ("From: / To:", "[PHOTO: ...]" + "name: message" lines, "Caption:", "Contacts").
+
+CAPTCHAS (2026-12-30, user's requests): scripts/captcha.gd replaces the old math/word ones. 10 drawn captchas; doing one
+correctly passes with PASS_CHANCE 0.4, else another appears.
+
+POINT AND CLICK + EYES SCREEN (2026-12-30, user's requests; control details chosen by the AI, confirm by playing).
+- Left click = sit / use / hide / leave box / pick up / put down / doors and treasure. Right click = throw (items, rocks),
+  stand up from a chair. Click beside a monitor = lean back. Old keys still work.
+- eyes_view.gd: 6 cameras per page with arrows; click select, drag turn, wheel zoom inside the picture, double click
+  full screen (arrows = previous / next camera), E / right click / button = back. Gate is a button too.
+
+PUSH, MONITOR, HACKER (2026-12-30, user's requests). Not yet tested on 2+ machines.
+- Softer bounce (BOUNCE, BOUNCE_KEEP in carry.gd; ROCK_BOUNCE).
+- Pushing in the Handlers' room: colleagues have solid proxies (BODY_WIDE*); the rig's head wall check ignores players.
+- Frozen monitor: use = off, use again = on, BOOT_TIME 3.5 s start-up screen, then fixed. Synced.
+- The Hacker's second monitor shows the Runner feed like every desk (no NO SIGNAL).
+
+BOUNCES, TELEPORT, HAND (2026-12-30, user's requests). Not yet tested on 2+ machines.
+- Thrown things (carry.gd) and lobby rocks bounce off players (BODY_RADIUS / BOUNCE, ROCK_BOUNCE). The thrower's
+  machine decides the hit and tells the victim. Guards unchanged.
+- Fixed: a knocked-down Handler jumped to the room's middle on other screens (rig took its parent, the room, as his
+  spot; rig.stands_alone = true in handler_room.gd).
+- Others see a drawing hand glide to the board and back (REACH_TIME in carry.gd).
+
+OUTLINE, SPAWN, PROXIMITY VOICE (2026-12-30, user's requests). Overrides "everyone hears everyone".
+- outline.gd: white rim on the pickup aimed at (crayons, sponge, fan, real + fake treasure, keycards).
+- Handlers start on foot in the middle of the room (SPAWN_AT / SPAWN_GAP in handler_room.gd).
+- proximity.gd holds all numbers. Handlers hear each other and the waiting room is 3D / directional. The Runner hears a
+  Handler only through the desk mics (each has its own range and gain); away from all of them = silent. Handlers hear
+  the Runner as before. After the heist ends everybody is heard normally.
+- CHANGED SABOTAGE: an unplugged mic cable now kills that DESK's mic for the Runner; it no longer mutes the person
+  (decided by the AI, confirm with the user).
+- Not yet tested with real microphones or 2+ machines.
+
 ------------------------------------------------------------------------------
 3. CURRENT STATE IN ONE PARAGRAPH
 ------------------------------------------------------------------------------
@@ -235,8 +340,8 @@ a) Scaling with player count (players = Net.roles.size(), Runner included):
 b) Randomization (all from Net.heist_seed, so every machine gets the same):
    - Door codes, clue documents: were already seeded per heist (locksmith_data).
    - Guard routes: each loop starts at a random waypoint and runs a random
-     direction; a guard never starts within 12 cells of the elevator and two
-     guards never start within 8 cells of each other. Extra guards walk the
+	 direction; a guard never starts within 12 cells of the elevator and two
+	 guards never start within 8 cells of each other. Extra guards walk the
 	 level's loop from the other half.
    - Hiding boxes / furniture: the code can use only a fraction of them per heist
 	 (HIDING_KEEP, PROPS_KEEP in heist_scaling.gd) but the user does NOT want that:
@@ -249,12 +354,12 @@ b) Randomization (all from Net.heist_seed, so every machine gets the same):
 	 MAP text). Would need a level-format change (e.g. several candidate T cells).
 c) Fallbacks for unfilled roles (the "weaker solo tools"):
    - Locksmith missing: the Runner's keypad shows a notebook with two digits
-     of each code readable (this already existed).
+	 of each code readable (this already existed).
    - Eyes missing (fewer than 3 players): lasers/tripwires near the Runner become
-     visible to him (4 m, 8 m with the phone flash on); cameras spot him 1.6x slower; he
-     has 3 rocks (G) that knock a camera offline for 8 s.
+	 visible to him (4 m, 8 m with the phone flash on); cameras spot him 1.6x slower; he
+	 has 3 rocks (G) that knock a camera offline for 8 s.
    - Hacker missing: no fallback; every Hacker ability is a bonus and doors
-     still open with codes.
+	 still open with codes.
    - Navigator missing: only possible with 1 player (testing); no fallback.
    - Sabotage events only target roles that are present.
    DESIGN QUESTIONS FOR THE USER (decisions were made by the AI, not the user):
@@ -277,10 +382,10 @@ Offline (no network) R still just reloads the heist.
   * Earnings: win 400 + 0.5 per second left + 150 if no alarm - 60 per alarm point
 	(at least 100); a FAILED heist pays NOTHING (user's decision).
   * Role rotation: each heist everybody moves one role on (Runner -> Navigator ->
-    Eyes -> Locksmith -> Hacker -> Runner). Shown in the shop.
+	Eyes -> Locksmith -> Hacker -> Runner). Shown in the shop.
   * Difficulty per heist after the first: guards +7% speed, events +20% often,
-    time limit -7% (not below 70%), on top of the player-count scaling. It stops
-    rising after DIFFICULTY_STEPS_MAX = 3 heists (guards x1.21, events x1.6, time x0.79).
+	time limit -7% (not below 70%), on top of the player-count scaling. It stops
+	rising after DIFFICULTY_STEPS_MAX = 3 heists (guards x1.21, events x1.6, time x0.79).
   * THE SHOP IS AN ITEM SHOP (user's decision): a list of products in 4 categories.
 	The team owns ONE item per category (the best bought; stock item at the start).
 	Buying a better item REPLACES the old one ("buy Mic 3000", not "upgrade the mic").
@@ -427,18 +532,18 @@ checks the final look in the editor).
 ------------------------------------------------------------------------------
 2026-12-06  LOADING SCREEN (scripts/loading_screen.gd NEW; net.gd, main_menu.gd, pause_menu.gd, waiting_room.gd, shop.gd, building.gd). A bright full-screen cover with the
 			title, a progress bar, a percentage, a status line and a funny tip (TIPS). Net creates it as child 'Loading' FIRST (so it covers the very first frame).
-            AT START: the models + scenes in WARM_UP are loaded on other threads (bar 0-80%), then SETTLE frames behind the screen (the menu is built and drawn so
-            nothing pops in), then it fades out. EVERY SCENE CHANGE goes through Net.goto_scene(path) -> Loading.goto(path): fade in, threaded load (0-60%),
-            change_scene_to_packed, SETTLE frames (more for the building / waiting room: SETTLE_FRAMES_BY_SCENE), 100%, fade out. All scene changes were replaced:
-            main menu -> waiting room, leave, server lost, heist start (_begin_heist), shop, back to lobby, offline R reload. NEVER call change_scene_to_file directly
-            any more. Several requests at once: only the last one is used. Numbers at the top of loading_screen.gd (MIN_SHOW 0.6 s, fades, SETTLE_FRAMES, BAR_SPEED).
+			AT START: the models + scenes in WARM_UP are loaded on other threads (bar 0-80%), then SETTLE frames behind the screen (the menu is built and drawn so
+			nothing pops in), then it fades out. EVERY SCENE CHANGE goes through Net.goto_scene(path) -> Loading.goto(path): fade in, threaded load (0-60%),
+			change_scene_to_packed, SETTLE frames (more for the building / waiting room: SETTLE_FRAMES_BY_SCENE), 100%, fade out. All scene changes were replaced:
+			main menu -> waiting room, leave, server lost, heist start (_begin_heist), shop, back to lobby, offline R reload. NEVER call change_scene_to_file directly
+			any more. Several requests at once: only the last one is used. Numbers at the top of loading_screen.gd (MIN_SHOW 0.6 s, fades, SETTLE_FRAMES, BAR_SPEED).
 			NOTE: the real progress inside a scene's own _ready (the building generating itself) can't be measured, so the last part of the bar is time-based
-            (SETTLE frames). Add new big assets to WARM_UP. Checked headless (boot, menu -> lobby, lobby -> heist) with a screenshot; the timing on a real PC
+			(SETTLE frames). Add new big assets to WARM_UP. Checked headless (boot, menu -> lobby, lobby -> heist) with a screenshot; the timing on a real PC
 			and over a slow connection (a client may still be loading when the host's first messages arrive: the 30 s prep time covers it) is not checked.
 2026-12-06  KNOCKED-OUT PHYSICS RETHOUGHT (character_rig.gd, player.gd, waiting_room.gd, main_menu.gd). The previous version (rig-space sim + moving the spot + fictitious
 			forces) is GONE; it caused the bugs. NOW:
 			(1) The pieces are simulated in WORLD space (rb pos/rot are world; floor = rig's world y at the fall, _floor_y). The Player node does not matter to the
-                sim any more. Walls/furniture are asked ONCE per physics frame per piece (not per sub-step), the sim sleeps when still: about 13% cheaper than before.
+				sim any more. Walls/furniture are asked ONCE per physics frame per piece (not per sub-step), the sim sleeps when still: about 13% cheaper than before.
 			(2) KICKS ARE PER PIECE: CharacterRig._kick_check() runs on EVERY machine for every lying rig; the 'kickers' are the nodes of group "kickers": the local
 				Player (kick_state()) and the waiting room's avatar proxies (meta avatar_pos / avatar_vel; waiting_room.gd adds them to the group). A kicker walking
 				into a piece gives THAT piece his speed (KICK_GAIN 1.25, max KICK_MAX 4.5, a little lift KICK_LIFT and spin KICK_SPIN, KICK_COOLDOWN 0.12 s per piece);
@@ -468,25 +573,25 @@ checks the final look in the editor).
 			and the Handlers' feed ghost shows the same). Headless tests: head camera distance to head 0.000; a walker at 3 m/s shoved the body ~2 m along; the
 			spot ended at the head. NOT checked by eye with 2 machines; if the head camera feels too nauseating try lowering the head spin (not done) or tell me.
 2026-12-05  (1) Main menu: the character now stands at CAM_FRAC_MAIN 0.49 of the screen width (was ~0.40) so the buttons don't cover him; edit mode unchanged
-            (CAM_FRAC_EDIT 0.265). The camera shift is computed from the window shape (_shift_for), so it holds at any resolution.
-            (2) HEIST BUILDINGS LOOK LIKE THE MENU OFFICE: scripts/office_style.gd (NEW) makes the materials: wooden plank floor (two wood tones, planks 1 m),
-            cream walls with an orange lower band + light baseboard line (drawn as tiny pictures placed by WORLD position, so all wall pieces line up),
-            pale ceiling, warm ambient colour. building.gd uses it (wall_mat / floor_mat / ceiling / env.ambient_light_color). Also brighter light:
-            LIGHT_AMBIENT 0.6 -> 0.85, LIGHT_SUN 0.7 -> 0.3 (the sun-facing wall was overexposed). Checked headless with a screenshot of a level.
-            NOT done: props/furniture in the corridors, windows, pictures on level walls (the menu office has them). Tell me if you want those.
+			(CAM_FRAC_EDIT 0.265). The camera shift is computed from the window shape (_shift_for), so it holds at any resolution.
+			(2) HEIST BUILDINGS LOOK LIKE THE MENU OFFICE: scripts/office_style.gd (NEW) makes the materials: wooden plank floor (two wood tones, planks 1 m),
+			cream walls with an orange lower band + light baseboard line (drawn as tiny pictures placed by WORLD position, so all wall pieces line up),
+			pale ceiling, warm ambient colour. building.gd uses it (wall_mat / floor_mat / ceiling / env.ambient_light_color). Also brighter light:
+			LIGHT_AMBIENT 0.6 -> 0.85, LIGHT_SUN 0.7 -> 0.3 (the sun-facing wall was overexposed). Checked headless with a screenshot of a level.
+			NOT done: props/furniture in the corridors, windows, pictures on level walls (the menu office has them). Tell me if you want those.
 2026-12-05  MAIN MENU REDESIGN (main_menu.gd rewritten). A 3D office (built in code from boxes + assets: pc_table, pc_chair, monitor, wardrobe, water_dispenser, box,
-            table_lamp, office_door; _build_office) fills the window with the character in it (drag to turn). Left: title, Play (Net.host_steam at once; the
-            6-letter code is shown in the waiting room), Join Game (opens a small code box), Edit Character, Exit to desktop (quits). Hover = orange / red
-            + bigger. Gear icon top left = settings (PauseMenu.open_settings). Edit Character: buttons fade out, the camera slides (h_offset, CAM_SHIFT_*)
+			table_lamp, office_door; _build_office) fills the window with the character in it (drag to turn). Left: title, Play (Net.host_steam at once; the
+			6-letter code is shown in the waiting room), Join Game (opens a small code box), Edit Character, Exit to desktop (quits). Hover = orange / red
+			+ bigger. Gear icon top left = settings (PauseMenu.open_settings). Edit Character: buttons fade out, the camera slides (h_offset, CAM_SHIFT_*)
 			so he stands on the left, the editor (customizer.gd + name) opens on the right, '< Back' bottom left; Esc also goes back.
 			SECRET DEBUG MODE: type D E B U G on the main menu (again = off): shows 'Play LAN' (host) + address + 'Join LAN' above Play and a DEBUG MODE tag.
 			Add future debug things in _build_debug_box(). Camera / look constants at the top of main_menu.gd. The old 'LAN game' section and the always-
-            visible code field are gone (Join Game replaces it). Checked headless with screenshots at 1600x900; Steam play/join not tested.
+			visible code field are gone (Join Game replaces it). Checked headless with screenshots at 1600x900; Steam play/join not tested.
 2026-12-05  BRIGHT MENUS (no black): scripts/ui_theme.gd (NEW) = one Theme + all the colours (sunny orange background, cream panels, dark brown text,
-            orange buttons / tabs / sliders). Used by main_menu.gd (own cream cards, light blue box for the character), pause_menu.gd (cream panel,
-            warm veil instead of the black dim) and waiting_room.gd (wardrobe panel, Leave, level picker, code button; the labels over the 3D view
-            are unchanged). To restyle everything change the constants at the top of ui_theme.gd. NOT changed: the screens inside the 3D rooms
-            (monitors, phone, keypad) and shop.gd (it was already white and orange).
+			orange buttons / tabs / sliders). Used by main_menu.gd (own cream cards, light blue box for the character), pause_menu.gd (cream panel,
+			warm veil instead of the black dim) and waiting_room.gd (wardrobe panel, Leave, level picker, code button; the labels over the 3D view
+			are unchanged). To restyle everything change the constants at the top of ui_theme.gd. NOT changed: the screens inside the 3D rooms
+			(monitors, phone, keypad) and shop.gd (it was already white and orange).
 2026-12-05  NEW MAIN MENU (main_menu.gd rewritten, customizer.gd NEW). Left: title, name (remembered in user://profile.cfg), Host a game (Steam),
 			lobby code box + Join, LAN section (folded, for testing), Settings (opens the Esc menu's settings page: PauseMenu.open_settings()), Quit.
 			Right: your character in a SubViewport (drag to turn him, he sways when left alone) + the same customiser as the wardrobe (Torso / Eyes /
@@ -496,23 +601,23 @@ checks the final look in the editor).
 			SHORT LOBBY CODE (net.gd): the host makes a 6-character code (CODE_CHARS: no 0/O/1/I/L), stores it as Steam lobby data (key CODE_KEY) and
 			the joiner searches public lobbies with that code (worldwide, lobby_match_list) and joins the first. Old long lobby IDs still work. The code is
 			shown in the waiting room's top bar (click = copy) for host and clients (Net.lobby_code). NOT TESTED WITH REAL STEAM (stub only): check
-            host code -> join on a second PC. Note the project uses app id 480 (Spacewar), shared with other devs: collisions are very unlikely but
-            possible; with the real app id they disappear. Files: main_menu.gd, customizer.gd, net.gd, waiting_room.gd, pause_menu.gd.
+			host code -> join on a second PC. Note the project uses app id 480 (Spacewar), shared with other devs: collisions are very unlikely but
+			possible; with the real app id they disappear. Files: main_menu.gd, customizer.gd, net.gd, waiting_room.gd, pause_menu.gd.
 2026-12-04  FIX: Leave in the Esc menu only called Net.leave() and stayed in the scene (hundreds of errors per second, still in the lobby); it now also goes to the main menu (pause_menu.gd _on_leave, const MAIN_MENU).
 2026-12-04  HEAD TILTS ALL THE WAY DOWN FOR THE OTHERS (character_rig.gd only): near a wall/box lean_fit reduced the head's tilt too, so the
 			others saw him looking forward while he looked down. Now rig.look_total / the head rotation use the FULL look (full_lean + head),
 			while the torso lean and the head's slide are still held back by lean_fit (same positions as before) and the CAMERA offsets use
-            the reduced value (look_cam), so the first-person view is unchanged. _apply_wall_push uses the real (rotated) head, so it still never
-            clips (headless: depth 0 at 1.2 and 1.5 m from a box). Side effect: the body is pushed back a little more/less smoothly near boxes;
-            camera biggest step per frame 0.017 -> ~0.04 m in the test (CAM_FOLLOW in player.gd, 12, lower = smoother but laggier).
+			the reduced value (look_cam), so the first-person view is unchanged. _apply_wall_push uses the real (rotated) head, so it still never
+			clips (headless: depth 0 at 1.2 and 1.5 m from a box). Side effect: the body is pushed back a little more/less smoothly near boxes;
+			camera biggest step per frame 0.017 -> ~0.04 m in the test (CAM_FOLLOW in player.gd, 12, lower = smoother but laggier).
 2026-12-04  (1) HEAD THROUGH BOXES FIXED (character_rig.gd only). Cause: looking down next to a box, the big head cube sank DOWN into the
-            box top; the wall check only looked at sideways pushes (vertical contacts were ignored), so lean_fit stayed ~1 exactly when the
-            head was deepest in the box. Now _update_lean_fit also measures the leftover penetration in ANY direction after the sideways push
-            (new _leftover, _pose_ok; floor contacts below LEAN_FIT_FLOOR_Y 0.1 are ignored) and scans the amount of look-down from 100% downwards
-            (LEAN_FIT_STEPS 8, then 3 halvings) for the first one that fits. LEAN_FIT_DEPTH 0.03 = allowed leftover depth. LEAN_FIT_IN 14 -> 30
-            (the camera is smoothed separately by CAM_FOLLOW in player.gd). Headless test (1 m box, look down, then slowly up, 5 distances):
-            head-in-box depth 0.24 -> 0.00; camera biggest step per frame 0.070 -> 0.017 m. Not checked by the user in the editor.
-            (2) AUDIO SETTINGS now live in the Esc menu > Settings (scrollable): microphone + live level bar, speakers / headphones, other players'
+			box top; the wall check only looked at sideways pushes (vertical contacts were ignored), so lean_fit stayed ~1 exactly when the
+			head was deepest in the box. Now _update_lean_fit also measures the leftover penetration in ANY direction after the sideways push
+			(new _leftover, _pose_ok; floor contacts below LEAN_FIT_FLOOR_Y 0.1 are ignored) and scans the amount of look-down from 100% downwards
+			(LEAN_FIT_STEPS 8, then 3 halvings) for the first one that fits. LEAN_FIT_DEPTH 0.03 = allowed leftover depth. LEAN_FIT_IN 14 -> 30
+			(the camera is smoothed separately by CAM_FOLLOW in player.gd). Headless test (1 m box, look down, then slowly up, 5 distances):
+			head-in-box depth 0.24 -> 0.00; camera biggest step per frame 0.070 -> 0.017 m. Not checked by the user in the editor.
+			(2) AUDIO SETTINGS now live in the Esc menu > Settings (scrollable): microphone + live level bar, speakers / headphones, other players'
 			voices, a volume per player. The separate audio panel, its 'Audio settings' top button and the Esc-opens-menu-behind-it bug are GONE.
 			voice.gd keeps only functions the menu calls (get_input_devices, set_input_device, set_output_device, set_voice_volume,
 			set_player_volume, save_audio_settings). Files: character_rig.gd, pause_menu.gd, voice.gd.

@@ -53,6 +53,8 @@ const SEND_INTERVAL := 1.0 / 30.0
 
 # true = this is just a "ghost" of the Runner shown to Handlers
 var is_remote := false
+var show_dot := true            # false where the scene draws its own (handler_room.gd)
+var aim_check := Callable()     # (collider) -> can it be clicked? (empty = aim_hud.gd decides)
 var lobby_mode := false   # true in the waiting room: moves like the Runner, but nothing is sent to the Net's runner_state (waiting_room.gd syncs it)
 var input_locked := false:   # no walking, looking or keys (a panel is open); also while the Esc menu is open
 	get:
@@ -74,6 +76,8 @@ var body_mesh: Node3D          # the character (CharacterRig) or, if the model i
 var rig = null
 var hiding_box: Node = null
 var stamina := STAMINA_MAX
+var boost_left := 0.0            # energy drink: seconds of endless stamina
+var click_hook := Callable()     # the heist's items (building.gd use_click): true = it used the click
 var exhausted := false
 var stance := Stance.STAND
 # sabotage events on the Runner
@@ -111,6 +115,14 @@ var _saved_layer := 0
 var _saved_mask := 0
 
 func _ready() -> void:
+	if not is_remote:
+		var aim_layer := CanvasLayer.new()
+		aim_layer.layer = 5
+		add_child(aim_layer)
+		var aim: Control = load("res://scripts/aim_hud.gd").new()
+		aim.me = self
+		aim_layer.add_child(aim)
+		(func(): if hint_label != null: load("res://scripts/key_prompts.gd").skin(hint_label)).call_deferred()
 	cam_pivot = Node3D.new()
 	head.add_child(cam_pivot)
 	camera.reparent(cam_pivot, false)
@@ -158,7 +170,7 @@ func _ready() -> void:
 	var hint_layer := CanvasLayer.new()
 	add_child(hint_layer)
 	hint_label = Label.new()
-	Keys.live(hint_label, func(): return "Hiding  -  press %s to come out" % Keys.label("interact"))
+	Keys.live(hint_label, func(): return "Hiding  -  click to come out")
 	hint_label.add_theme_font_size_override("font_size", 26)
 	hint_label.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
 	hint_label.grow_horizontal = Control.GROW_DIRECTION_BOTH
@@ -338,10 +350,13 @@ func sab_start(type: int) -> void:
 	match type:
 		Sab.FLICKER:
 			if sab_flicker <= 0.0:
-				flick_user_on = flashlight.visible
+				if not flashlight.visible:   # only a flashlight that is in use can start to flicker
+					sab_ended.emit.call_deferred(Sab.FLICKER, false)
+					return
+				flick_user_on = true
 				sab_flicker = 8.0
-		Sab.INVERT:
-			sab_invert = 6.0
+		Sab.NAUSEA:
+			sab_invert = NAUSEA_TIME
 		Sab.SNEEZE:
 			phone.close()   # the phone goes away, the sneeze is coming
 			qte_active = true
@@ -355,13 +370,51 @@ func sab_clear_all() -> void:
 		flashlight.visible = flick_user_on
 	sab_flicker = 0.0
 	sab_invert = 0.0
+	_nausea_overlay(0.0)
 	qte_active = false
 	qte_box.visible = false
 	AudioServer.set_bus_volume_db(0, 0.0)
 	camera.rotation.z = 0.0
 
+const NAUSEA_TIME := 7.0
+var _nausea: ColorRect
+
+# swirls the picture around the middle of the screen (0 = gone)
+func _nausea_overlay(strength: float) -> void:
+	if strength <= 0.0:
+		if _nausea != null:
+			_nausea.get_parent().visible = false
+		return
+	if _nausea == null:
+		var layer := CanvasLayer.new()
+		layer.layer = 2
+		add_child(layer)
+		_nausea = ColorRect.new()
+		_nausea.set_anchors_preset(Control.PRESET_FULL_RECT)
+		_nausea.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var shader := Shader.new()
+		shader.code = """shader_type canvas_item;
+uniform sampler2D screen : hint_screen_texture, filter_linear;
+uniform float strength = 0.0;
+void fragment() {
+	vec2 d = SCREEN_UV - vec2(0.5);
+	float r = length(d);
+	float a = strength * sin(TIME * 1.7) * 1.1 * max(0.0, 0.7 - r);
+	vec2 q = vec2(d.x * cos(a) - d.y * sin(a), d.x * sin(a) + d.y * cos(a)) + vec2(0.5);
+	vec2 ghost = vec2(cos(TIME * 2.3), sin(TIME * 2.3)) * 0.012 * strength;
+	COLOR = mix(texture(screen, q), texture(screen, q + ghost), 0.4);
+}"""
+		var mat := ShaderMaterial.new()
+		mat.shader = shader
+		_nausea.material = mat
+		layer.add_child(_nausea)
+	_nausea.get_parent().visible = true
+	(_nausea.material as ShaderMaterial).set_shader_parameter("strength", strength)
+
 func _sab_tick(delta: float) -> void:
 	shake = maxf(shake - delta * 2.0, 0.0)
+	if sab_flicker > 0.0 and not flick_user_on:   # switched off / put away: nothing left to flicker
+		sab_flicker = 0.001
 	if sab_flicker > 0.0:
 		sab_flicker -= delta
 		flick_phase -= delta
@@ -371,12 +424,15 @@ func _sab_tick(delta: float) -> void:
 		if sab_flicker <= 0.0:
 			flashlight.visible = flick_user_on
 			sab_ended.emit(Sab.FLICKER, false)
-	if sab_invert > 0.0:
+	if sab_invert > 0.0:   # nausea: the picture swirls and sways (the controls stay as they are)
 		sab_invert -= delta
-		camera.rotation.z = sin(Time.get_ticks_msec() / 250.0) * 0.12
+		var strength := clampf(minf(sab_invert, NAUSEA_TIME - sab_invert), 0.0, 1.0)   # fades in and out
+		camera.rotation.z = sin(Time.get_ticks_msec() / 420.0) * 0.16 * strength
+		_nausea_overlay(strength)
 		if sab_invert <= 0.0:
 			camera.rotation.z = 0.0
-			sab_ended.emit(Sab.INVERT, false)
+			_nausea_overlay(0.0)
+			sab_ended.emit(Sab.NAUSEA, false)
 	if qte_active:
 		qte_time -= delta
 		if qte_time <= 0.0:
@@ -464,9 +520,8 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		if stance == Stance.STUMBLE:
 			return   # lying on the floor: he can't look around
-		var inv := -1.0 if sab_invert > 0.0 else 1.0   # migraine
-		rotate_y(-event.relative.x * MOUSE_SENS * inv)
-		head.rotate_x(-event.relative.y * MOUSE_SENS * inv)
+		rotate_y(-event.relative.x * MOUSE_SENS)
+		head.rotate_x(-event.relative.y * MOUSE_SENS)
 		head.rotation.x = clampf(head.rotation.x, deg_to_rad(-85), deg_to_rad(85))
 	elif event is InputEventKey and event.pressed and not event.echo:
 		if qte_active and Keys.pressed(event, "sneeze"):
@@ -490,11 +545,17 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif Keys.pressed(event, "crouch"):
 			_try_roll()   # crouch while sprinting = roll
 	elif event is InputEventMouseButton and event.pressed:
-		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+		if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED   # (this click only takes the mouse back)
+		elif event.button_index == MOUSE_BUTTON_LEFT and stance != Stance.STUMBLE:
+			if hiding_box != null:
+				_exit_hiding()
+			elif not (click_hook.is_valid() and click_hook.call()):
+				_try_interact(true)
 
-func _try_interact() -> void:
+func _try_interact(clicked := false) -> void:
 	# the boxes are low, so the eye-level ray can pass over them: check for a box in front of him first
-	var box := _box_in_front()
+	var box := null if clicked else _box_in_front()   # (a click must be ON the box)
 	if box != null:
 		_enter_hiding(box)
 		return
@@ -846,14 +907,18 @@ func _physics_process(delta: float) -> void:
 
 	if phone != null and phone.captures_keys():
 		input_dir = Vector2.ZERO   # typing in the chat / playing a game
-	if sab_invert > 0.0:
-		input_dir = -input_dir   # migraine
 	var direction := (transform.basis * Vector3(input_dir.x, 0, input_dir.y)).normalized()
+	if sab_invert > 0.0:   # nausea: he can't quite walk a straight line
+		direction = direction.rotated(Vector3.UP, sin(Time.get_ticks_msec() / 330.0) * 0.28)
 	var moving := input_dir != Vector2.ZERO
 	if moving:
 		move_dir = direction
 	var crouch_held := not input_locked and Keys.down("crouch")
 	_set_stance(Stance.CROUCH if crouch_held else Stance.STAND)
+	if boost_left > 0.0:
+		boost_left -= delta
+		stamina = STAMINA_MAX
+		exhausted = false
 	var want_sprint := moving and not exhausted and stamina > 0.0 and not crouch_held and Keys.down("sprint")
 	_set_sprinting(want_sprint)
 	var speed := SPEED * (CROUCH_SPEED_FACTOR if crouch_held else 1.0)

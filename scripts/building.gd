@@ -3,6 +3,11 @@ extends Node3D
 const DoorScript := preload("res://scripts/door.gd")
 const DOOR_MODEL_PATH := "res://assets/office_door.glb"
 const TargetScript := preload("res://scripts/target.gd")
+const Outline := preload("res://scripts/outline.gd")
+const Prox := preload("res://scripts/proximity.gd")
+const RoomScript := preload("res://scripts/handler_room.gd")
+const CarryScript := preload("res://scripts/carry.gd")
+const CARD_AIM_RANGE := 3.0     # a keycard gets its outline when you look at it from this close
 const HidingBoxScript := preload("res://scripts/hiding_box.gd")
 const PropsScript := preload("res://scripts/props.gd")
 const ScalingScript := preload("res://scripts/heist_scaling.gd")
@@ -61,7 +66,28 @@ var _prep_shown := -1
 var _props_used: Array = []
 var won := false
 var sabotage: Node
-var traps: Node          # lasers and tripwires (traps.gd)
+const AUTO_SHOP := 10.0      # seconds after the heist ends before everybody is taken to the shop (the host can skip with R)
+var _shop_timer: Timer
+const Items := preload("res://scripts/items.gd")
+const InventoryHud := preload("res://scripts/inventory_hud.gd")
+var inventory: Control       # (Runner) the three item slots
+var smoke_left := 0.0        # > 0: the guards can't see him
+var lozenge_left := 0.0      # (Runner) > 0: his voice doesn't alert them
+const HELD_AT := Vector3(0.3, -0.26, -0.6)   # where the hand is, seen from his eyes
+var held_item := -1          # Items.LIST index in the Runner's hand, -1 = nothing
+var _held_node: Node3D
+var _held_shown := -1
+var _held_hand: Node3D       # (Runner) the hand he sees
+var _outlined: Variant    # the pickup with the white outline
+var _at_handler := {}     # (Runner) peer id -> {"pos", "desk"}: where each Handler is, for the desk mics
+var _dead_mics := {}      # (Runner) sabotaged Handler number -> the desk whose mic is unplugged
+var gates: Node          # the laser gates (gates.gd)
+var carry: Node3D        # things to pick up and throw (carry.gd). None are placed yet: carry.add_item(...) adds one
+var door_lock := {}      # door id -> "green" / "blue" (only the locked doors)
+var cards := {}          # lock colour -> the keycard lying in the building (gone once picked up)
+var held_cards := {}     # lock colour -> true: the Runner carries it
+var card_label: Label = null
+var _card_asked := {}
 var elapsed := 0.0
 var objective_label := Label.new()
 var win_label := Label.new()
@@ -160,6 +186,25 @@ func _ready() -> void:
 		hacker_view = hv
 		room.add_view("Hacker", hv)
 
+
+	_spawn_guard()
+	_setup_locks()
+	cam_system = preload("res://scripts/cam_system.gd").new()
+	add_child(cam_system)
+	var facing: Array = CAM_FACING.duplicate()
+	facing.resize(cam_cells.size())
+	for rc in level.get("ROOM_CAMS", []):
+		facing.append(rc["facing"])
+		cam_cells[cam_cells.size() + 1] = rc["cell"]
+	cam_system.setup(self, cam_cells, facing, multiplayer.is_server(), WALL_HEIGHT)
+	gates = preload("res://scripts/gates.gd").new()
+	add_child(gates)
+	gates.setup(self)
+	_make_cards()
+	carry = preload("res://scripts/carry.gd").new()
+	add_child(carry)
+	carry.setup("world")
+	if not is_runner:
 		var bp_layer := CanvasLayer.new()
 		room.desk_vp["Navigator"].add_child(bp_layer)
 		blueprint = preload("res://scripts/blueprint.gd").new()
@@ -168,21 +213,17 @@ func _ready() -> void:
 		var plan_rng := RandomNumberGenerator.new()   # the same turn and mirroring on every Handler's machine
 		plan_rng.seed = Net.heist_seed + 71
 		blueprint.setup(MAP, plan_rng.randi() % 4, plan_rng.randi() % 2 == 0, _find_cell("T"), plan_rng.randi())
-		blueprint.set_cameras(cam_cells, CAM_FACING)   # where the numbered cameras are
+		blueprint.set_cameras(cam_cells, facing)   # where the numbered cameras are
+		var locks := {}
+		for cell in DOOR_INFO:
+			if DOOR_INFO[cell].has("lock"):
+				locks[cell] = DOOR_INFO[cell]["lock"]
+		blueprint.set_marks(level.get("GATES", []), locks)
 		room.add_view("Navigator", bp_layer)
-
-	_spawn_guard()
-	_setup_locks()
-	cam_system = preload("res://scripts/cam_system.gd").new()
-	add_child(cam_system)
-	cam_system.setup(self, cam_cells, CAM_FACING, multiplayer.is_server(), WALL_HEIGHT)
-	traps = preload("res://scripts/traps.gd").new()   # lasers and tripwires, only visible to Eyes in infrared
-	add_child(traps)
-	traps.setup(self, int(level.get("TRAPS", -1)))
 	if not is_runner:
 		var eyes := preload("res://scripts/eyes_view.gd").new()
 		room.desk_vp["Eyes"].add_child(eyes)
-		eyes.setup(cam_system)
+		eyes.setup(cam_system, gates)
 		room.add_view("Eyes", eyes)
 	Net.guard_state.connect(_on_guard_state)
 	if is_runner:
@@ -192,11 +233,29 @@ func _ready() -> void:
 	Net.event_received.connect(_on_event)
 	Net.session_changed.connect(_refresh_end_label)
 	Net.phone_frame.connect(_on_phone_frame)
+	if player_node != null or room != null:
+		var layer := CanvasLayer.new()
+		add_child(layer)
+		inventory = InventoryHud.new()
+		layer.add_child(inventory)
+		if is_runner:
+			player_node.click_hook = use_click
+		else:
+			room.item_click = use_handler
+	var voice := get_node_or_null("/root/Net/Voice")
+	if is_runner and voice != null:
+		voice.placer = _voice_gain
+		Net.handler_pose.connect(_on_handler_at)
 	sabotage = preload("res://scripts/sabotage.gd").new()   # random sabotage events + the replay log (phase 9)
 	add_child(sabotage)
 	sabotage.setup(self, room, my_role, float(level.get("EVENT_RATE", 1.0)) * SessionScript.event_rate_factor(Net.session))
 
 func _process(delta: float) -> void:
+	_show_held.call_deferred()   # (after the character has animated its hands)
+	_process_cards()
+	_process_carry(delta)
+	_outlined = Outline.move(_outlined, _aimed_pickup())
+	_update_items(delta)
 	if _rock_msg_t > 0.0:
 		_rock_msg_t -= delta
 		if _rock_msg_t <= 0.0:
@@ -225,7 +284,18 @@ func _process(delta: float) -> void:
 		head.rotation.x = lerpf(head.rotation.x, ghost_pitch, t)
 		
 func _unhandled_input(event: InputEvent) -> void:
-	# G: throw a rock (it knocks the camera or the guard you are looking at out for a few seconds)
+	# right click = throw, the same as the throw key
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_RIGHT and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+		if is_runner and player_node != null and not player_node.input_locked and player_node.stance != player_node.Stance.STUMBLE:
+			if carry != null and carry.mine() >= 0:
+				carry.throw(player_node.camera)
+			elif rock_label != null and not won and not prepping and rocks_left > 0:
+				_throw_rock()
+		return
+	if is_runner and carry != null and carry.mine() >= 0 and Keys.pressed(event, "rock") and not event.is_echo() and event.is_pressed():
+		carry.throw(player_node.camera)
+		return
+	# G: throw a rock (it knocks the guard you are looking at out for a few seconds)
 	if event is InputEventKey and event.pressed and not event.echo and Keys.pressed(event, "rock"):
 		if is_runner and rock_label != null and not won and not prepping and rocks_left > 0 and not (keypad != null and keypad.visible):
 			_throw_rock()
@@ -237,6 +307,8 @@ func _unhandled_input(event: InputEvent) -> void:
 		if Keys.pressed(event, "again"):
 			if Net.is_online():
 				if SessionScript.is_active(Net.session):
+					if _shop_timer != null:
+						_shop_timer.stop()
 					Net.goto_shop()   # the shop, then back to the waiting room
 				else:
 					Net.return_to_lobby()
@@ -324,12 +396,6 @@ func set_runner_hidden(h: bool) -> void:
 func _check_seen_hiding() -> void:
 	if guards.is_empty() or not guards[0].authority:
 		return
-	var cam := -1
-	if cam_system != null:
-		cam = cam_system.camera_seeing_runner()
-	if cam >= 0:
-		cam_system.flash(cam)
-		Net.send_event("spotted", float(cam + 1))
 	# a guard who saw it arrests him; otherwise (a camera saw it) the nearest guard goes
 	var seer: Node = null
 	var seer_d := INF
@@ -338,8 +404,6 @@ func _check_seen_hiding() -> void:
 		if g.sees_runner_now() and d < seer_d:
 			seer = g
 			seer_d = d
-	if seer == null and cam >= 0:
-		seer = nearest_guard(runner_pos, false)
 	if seer != null:
 		seer.arrest(nearest_box_pos(runner_pos))
 
@@ -437,9 +501,14 @@ func _make_door(c: int, r: int, pos: Vector3) -> void:
 	door_rooms[door_count] = info["room"]
 	door_locked[door_count] = bool(info.get("locked", true))
 	door_centers[door_count] = pos
-	_make_plaques(pos, info["room"], info["color"], not (_is_wall(c - 1, r) and _is_wall(c + 1, r)))
+	var sign_text: String = info["room"]
+	if info.has("lock"):
+		sign_text += " " + ("■GREEN" if info["lock"] == "green" else "▲BLUE")
+	_make_plaques(pos, sign_text, info["color"], not (_is_wall(c - 1, r) and _is_wall(c + 1, r)))
 	door.door_id = door_count
 	doors[door_count] = door
+	if door_locked[door_count] and info.has("lock"):
+		door_lock[door_count] = info["lock"]
 	door_cells[Vector2i(c, r)] = door
 	door_count += 1
 	door.state_changed.connect(_on_door_changed)
@@ -691,7 +760,7 @@ func _update_objective() -> void:
 	elif has_target or has_decoy:
 		objective_label.text = "Got it! Get back to the green tile."
 	else:
-		objective_label.text = "Find the yellow cube. Press %s to grab." % Keys.label("interact")
+		objective_label.text = "Find the yellow cube. Click it to grab."
 
 var _end_head := ""   # the title of the end screen (the hint, the session money and the replay are added by _refresh_end_label)
 
@@ -711,7 +780,13 @@ func _refresh_end_label() -> void:
 	var hint := "Press %s to play again" % Keys.label("again")
 	if Net.is_online():
 		if SessionScript.is_active(Net.session):
-			hint = "Host: press %s for the shop" % Keys.label("again") if multiplayer.is_server() else "Waiting for the host..."
+			hint = "Off to the shop...  (host: %s to go now)" % Keys.label("again") if multiplayer.is_server() else "Off to the shop..."
+			if multiplayer.is_server() and _shop_timer == null:
+				_shop_timer = Timer.new()
+				_shop_timer.one_shot = true
+				add_child(_shop_timer)
+				_shop_timer.timeout.connect(Net.goto_shop)
+				_shop_timer.start(AUTO_SHOP)
 		else:
 			hint = "Host: press %s to return to the lobby" % Keys.label("again") if multiplayer.is_server() else "Waiting for the host..."
 	win_label.text = "%s%s\n\n%s" % [_end_head, SessionScript.result_text(Net.session), hint]
@@ -779,9 +854,14 @@ func _on_event(kind: String, value: float) -> void:
 			var di := int(value)
 			if di >= 0 and di < decoys.size() and is_instance_valid(decoys[di]):
 				decoys[di].queue_free()
-		"rock":
-			if cam_system != null:
-				cam_system.handle_rock_value(value)
+		"hold_item":
+			held_item = int(value)
+		"use_item":
+			_item_effect(int(value))
+		"dartguard":
+			var dg := int(value)
+			if multiplayer.is_server() and dg >= 0 and dg < guards.size():
+				guards[dg].knock_out(guards[dg].DART_TIME)
 		"rockguard":
 			var rg := int(value)
 			if multiplayer.is_server() and rg >= 0 and rg < guards.size():
@@ -815,21 +895,22 @@ func _on_event(kind: String, value: float) -> void:
 			_update_alarm()
 		"lights":
 			set_lights(value > 0.5)
-		"cam":
-			if cam_system != null:
-				cam_system.apply_sync(value)
-		"trap":
-			if traps != null:
-				traps.flash(int(value) - 1)
-		"spotted":
-			if cam_system != null:
-				cam_system.flash(int(value) - 1)
-		"tool":
-			if cam_system != null:
-				cam_system.handle_request_value(value)
-		"camstate":
-			if cam_system != null:
-				cam_system.apply_state(value)
+		"gate":
+			if gates != null:
+				gates.apply_state(value)
+		"gatereq":
+			if gates != null:
+				gates.handle_request(int(value))
+		"gatehit":
+			_noise_at_gate(int(value))
+		"card":
+			if multiplayer.is_server():
+				_take_card(int(value))
+		"gotcard":
+			_card_taken(int(value))
+		"cardopen":
+			if multiplayer.is_server():
+				_open_with_card(int(value))
 		"aimreq":
 			if cam_system != null:
 				cam_system.handle_aim_request(value)
@@ -863,6 +944,7 @@ func _on_event(kind: String, value: float) -> void:
 		"badcode":
 			if keypad != null:
 				keypad.show_wrong()
+			_wrong_beep(int(value))
 
 func _find_cell(ch: String) -> Vector2i:
 	for r in MAP.size():
@@ -906,6 +988,8 @@ func _on_guard_state(id: int, pos: Vector3, yaw: float, state: int) -> void:
 		guards[id].set_net_state(pos, yaw, state)
 
 func _on_loud() -> void:
+	if lozenge_left > 0.0:
+		return
 	if multiplayer.is_server():
 		if guards_hear(runner_pos):
 			add_alarm(1)
@@ -917,6 +1001,7 @@ func on_runner_caught() -> void:
 		return
 	_show_lose("Caught by the guard!")
 	Net.send_event("caught", 0.0)
+	Net.session_lose_runner()
 
 func add_alarm(n: int) -> void:
 	if not multiplayer.is_server() or won:
@@ -983,15 +1068,17 @@ func alarm_fraction() -> float:
 	return float(alarm) / ALARM_MAX 
 
 func _setup_locks() -> void:
-	has_locksmith = Net.roles.values().has(Net.HANDLER)   # (the notebook is only for a Runner playing completely alone)
+	has_locksmith = true   # (no notebook any more: a Runner on his own finds the keycards)
 	locksmith = preload("res://scripts/locksmith_data.gd").new()
 	var coded_rooms := {}   # only the doors that really have a code
 	for id in door_rooms:
 		if door_locked.get(id, true):
 			coded_rooms[id] = door_rooms[id]
-	locksmith.generate(Net.heist_seed, coded_rooms, level)
+	locksmith.generate(Net.heist_seed, coded_rooms, level, door_lock)
 	for id in coded_rooms:
 		locksmith.colors[id] = doors[id].door_color
+	for id in coded_rooms:
+		doors[id].locked_attempt.connect(_try_card)
 	for id in doors:
 		doors[id].locked = door_locked.get(id, true)
 		doors[id].locked_attempt.connect(_on_locked_attempt)
@@ -1014,7 +1101,7 @@ func _setup_locks() -> void:
 		_make_rock_hud()
 		var hint_layer := CanvasLayer.new()
 		add_child(hint_layer)
-		lock_hint.text = "Locked. Use the keypad next to the door."
+		lock_hint.text = "Locked. Find a keycard of this colour, or enter the code at the keypad."
 		lock_hint.add_theme_font_size_override("font_size", 24)
 		lock_hint.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
 		lock_hint.offset_top = -130.0
@@ -1075,7 +1162,7 @@ func _make_rock_hud() -> void:
 func _update_rock_label(msg := "") -> void:
 	if rock_label == null:
 		return
-	rock_label.text = msg if msg != "" else ("%s: throw a rock at a guard (%d left)" if has_eyes else "%s: throw a rock at a camera or a guard (%d left)") % [Keys.label("rock"), rocks_left]
+	rock_label.text = msg if msg != "" else "Right click: throw a rock at a guard (%d left)" % rocks_left
 	rock_label.modulate = Color(1.0, 0.8, 0.3, 1.0) if msg != "" else Color(1, 1, 1, 0.7)
 	_rock_msg_t = 2.5 if msg != "" else 0.0
 
@@ -1086,7 +1173,6 @@ func _throw_rock() -> void:
 	var origin := cam.global_position
 	var fwd := -cam.global_transform.basis.z
 	var space := get_world_3d().direct_space_state
-	var best := -1
 	var best_guard := -1
 	var best_dot: float = cam_system.ROCK_CONE_COS
 	for gi in guards.size():   # guards are targets too: the one nearest to the middle of the screen
@@ -1105,28 +1191,10 @@ func _throw_rock() -> void:
 		if not space.intersect_ray(gq).is_empty():
 			continue
 		best_guard = gi
-		best = -1
 		best_dot = gdot
-	for i in (0 if has_eyes else cam_system.mounts.size()):   # with Eyes, rocks only hit guards
-		var mp: Vector3 = cam_system.mounts[i].global_position
-		var to := mp - origin
-		var d := to.length()
-		if d > cam_system.ROCK_RANGE or d < 0.5:
-			continue
-		var dot := fwd.dot(to / d)
-		if dot < best_dot:
-			continue
-		var q := PhysicsRayQueryParameters3D.create(origin, mp - to / d * 0.3, 1, [player_node.get_rid()])
-		if not space.intersect_ray(q).is_empty():
-			continue   # a wall is in the way
-		best = i
-		best_guard = -1
-		best_dot = dot
 	var target: Vector3
 	if best_guard >= 0:
 		target = guards[best_guard].global_position + Vector3(0, 1.4, 0)
-	elif best >= 0:
-		target = cam_system.mounts[best].global_position
 	else:
 		var q2 := PhysicsRayQueryParameters3D.create(origin, origin + fwd * 14.0, 1, [player_node.get_rid()])
 		var hit := space.intersect_ray(q2)
@@ -1152,12 +1220,9 @@ func _throw_rock() -> void:
 			else:
 				Net.send_event("rockguard", float(best_guard))
 			_update_rock_label("Hit guard %d! He is out cold for %d s." % [best_guard + 1, int(guards[best_guard].KNOCK_TIME)])
-		elif best >= 0:
-			cam_system.request_rock(best)
-			_update_rock_label("Hit camera %d! It has no signal for %d s." % [best + 1, int(cam_system.ROCK_DOWN_TIME)])
 		else:
 			_update_rock_label("Missed. %d rock(s) left." % rocks_left))
-	if best < 0 and best_guard < 0:
+	if best_guard < 0:
 		_update_rock_label()
 
 # E on a locked door from the hall side: the code goes in at the keypad on the wall, not at the door
@@ -1176,6 +1241,9 @@ func _on_keypad_panel_used(id: int) -> void:
 	if not is_runner or keypad == null or won or keypad.visible:
 		return
 	if not doors.has(id) or not doors[id].locked:
+		return
+	if held_cards.has(door_lock.get(id, "")):
+		_try_card(id)
 		return
 	player_node.input_locked = true
 	keypad.open(id, locksmith.worn.get(id, []))
@@ -1253,9 +1321,9 @@ func _check_guess(id: int, code: String) -> void:
 		_unlock_door(id)
 		Net.send_event("unlock", float(id))
 	else:
-		add_alarm(1)
 		if keypad != null:
 			keypad.show_wrong()
+		_wrong_beep(id)
 		Net.send_event("badcode", float(id))
 
 func _unlock_door(id: int) -> void:
@@ -1384,7 +1452,8 @@ func _do_door_code(mode: int, id: int, code: String) -> void:
 	hack_result.emit(ok)
 	Net.send_event("hackres", 1.0 if ok else 0.0)
 	if not ok:
-		add_alarm(1)
+		_wrong_beep(id)
+		Net.send_event("badcode", float(id))
 		return
 	var door = doors[id]
 	if mode == 1:
@@ -1495,3 +1564,405 @@ func _end_blackout() -> void:
 		return
 	set_lights(true)
 	Net.send_event("lights", 1.0)
+
+# ---------- keycards ----------
+const LOCK_COLORS := {"green": Color(0.15, 0.95, 0.3), "blue": Color(0.2, 0.55, 1.0)}
+const CARD_REACH := 1.2   # walking this close picks it up
+
+func _make_cards() -> void:
+	var spots: Dictionary = level.get("CARDS", {})
+	for colour in spots:
+		var cell: Vector2i = spots[colour]
+		var root := Node3D.new()
+		root.position = Vector3((cell.x + 0.5) * CELL, 0.0, (cell.y + 0.5) * CELL)
+		add_child(root)
+		var stand := StandardMaterial3D.new()
+		stand.albedo_color = Color(0.35, 0.24, 0.15)
+		var table := MeshInstance3D.new()
+		var tm := BoxMesh.new()
+		tm.size = Vector3(0.6, 0.55, 0.45)
+		tm.material = stand
+		table.mesh = tm
+		table.position.y = 0.275
+		root.add_child(table)
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = LOCK_COLORS.get(colour, Color.WHITE)
+		mat.emission_enabled = true
+		mat.emission = mat.albedo_color
+		mat.emission_energy_multiplier = 0.6
+		var card := MeshInstance3D.new()
+		var cm := BoxMesh.new()
+		cm.size = Vector3(0.42, 0.03, 0.27)
+		cm.material = mat
+		card.mesh = cm
+		card.position.y = 0.57
+		card.rotation.y = 0.4
+		var holder := Node3D.new()
+		root.add_child(holder)
+		holder.add_child(card)
+		root.set_meta("card_holder", holder)
+		var stripe := MeshInstance3D.new()
+		var sm := BoxMesh.new()
+		sm.size = Vector3(0.42, 0.032, 0.06)
+		var dark := StandardMaterial3D.new()
+		dark.albedo_color = Color(0.05, 0.05, 0.05)
+		sm.material = dark
+		stripe.mesh = sm
+		stripe.position = Vector3(0.0, 0.57, 0.0)
+		stripe.rotation.y = 0.4
+		root.add_child(stripe)
+		cards[colour] = {"root": root, "card": card, "stripe": stripe}
+
+func _process_cards() -> void:
+	if not is_runner or won or player_node == null:
+		return
+	var i := 0
+	for colour in cards:
+		var c: Dictionary = cards[colour]
+		var at: Vector3 = (c["root"] as Node3D).position
+		var flat := Vector2(player_node.global_position.x - at.x, player_node.global_position.z - at.z)
+		if not held_cards.has(colour) and not _card_asked.has(colour) and flat.length() < CARD_REACH:
+			_card_asked[colour] = true
+			if multiplayer.is_server():
+				_take_card(i)
+			else:
+				Net.send_event("card", float(i))
+		i += 1
+
+# host
+func _take_card(i: int) -> void:
+	_card_taken(i)
+	Net.send_event("gotcard", float(i))
+
+func _card_taken(i: int) -> void:
+	if i < 0 or i >= cards.size():
+		return
+	var colour: String = cards.keys()[i]
+	held_cards[colour] = true
+	(cards[colour]["card"] as Node3D).visible = false
+	(cards[colour]["stripe"] as Node3D).visible = false
+	if card_label == null:
+		var layer := CanvasLayer.new()
+		layer.layer = 15
+		add_child(layer)
+		card_label = Label.new()
+		card_label.add_theme_font_size_override("font_size", 18)
+		card_label.position = Vector2(24, 80)
+		layer.add_child(card_label)
+	card_label.text = "Keycards: " + ", ".join(PackedStringArray(held_cards.keys().map(func(k): return str(k).to_upper())))
+
+# the Runner used a locked door or its keypad while carrying a card of its colour
+func _try_card(id: int) -> void:
+	if not is_runner or won or not held_cards.has(door_lock.get(id, "")):
+		return
+	if multiplayer.is_server():
+		_open_with_card(id)
+	else:
+		Net.send_event("cardopen", float(id))
+
+func _open_with_card(id: int) -> void:
+	if not doors.has(id) or not doors[id].locked or not held_cards.has(door_lock.get(id, "")):
+		return
+	_unlock_door(id)
+	Net.send_event("unlock", float(id))
+	doors[id].interact(door_centers[id] - doors[id].room_dir * 2.0, true)
+
+# ---------- noises ----------
+func _beep(at: Vector3, pitch: float, times: int) -> void:
+	var rate := 22050
+	var data := PackedByteArray()
+	var n := int(rate * 0.16) * times
+	data.resize(n * 2)
+	for s in n:
+		var on := (s % int(rate * 0.16)) < int(rate * 0.11)
+		data.encode_s16(s * 2, int(sin(TAU * pitch * s / rate) * 11000.0) if on else 0)
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.data = data
+	var p := AudioStreamPlayer3D.new()
+	p.stream = wav
+	p.position = at + Vector3(0, 1.4, 0)
+	p.max_distance = 30.0
+	add_child(p)
+	p.finished.connect(p.queue_free)
+	p.play()
+
+# wrong code: it beeps, and a guard who is close enough to hear it may come and look
+func _wrong_beep(id: int) -> void:
+	if not door_centers.has(id):
+		return
+	_beep(door_centers[id], 220.0, 2)
+	if multiplayer.is_server():
+		var at: Vector3 = door_centers[id] - doors[id].room_dir * 1.5
+		var g: Node = nearest_guard(at, false)
+		if g != null and not g.is_busy() and g.global_position.distance_to(at) < 14.0:
+			g.rush(at)
+
+# a laser gate was tripped: everybody hears it
+func alert_noise(at: Vector3, event: String) -> void:
+	for i in gates.gates.size():
+		if gates.gates[i]["pos"] == at:
+			_noise_at_gate(i)
+			Net.send_event(event, float(i))
+
+func _noise_at_gate(i: int) -> void:
+	if gates != null and i >= 0 and i < gates.gates.size():
+		_beep(gates.gates[i]["pos"], 880.0, 4)
+
+# ---------- throwing ----------
+func _process_carry(delta: float) -> void:
+	if carry == null or carry.items.is_empty():
+		return
+	if player_node != null:
+		carry.show_mine(delta, player_node.camera)
+	elif ghost != null and ghost.rig != null:
+		for id in Net.roles:
+			if Net.roles[id] == "Runner":
+				carry.show_theirs(id, ghost.rig, delta)
+	if multiplayer.is_server():   # a thrown thing knocks a guard out, like a rock
+		for g in guards:
+			if carry.hit_on(g.global_position, 0) != Vector3.ZERO:
+				g.knock_out()
+
+# ---------- pickup outline ----------
+func _aimed_pickup() -> Variant:
+	if not is_runner or won or player_node == null or player_node.hiding_box != null:
+		return null
+	var ray: RayCast3D = player_node.interact_ray
+	if ray.is_colliding():
+		var hit = ray.get_collider()
+		if hit is TargetScript:
+			return hit
+	if inventory != null and inventory.selected < 0 and _aimed_item() != null:
+		return _aimed_item()
+	var cam: Camera3D = player_node.camera
+	for colour in cards:   # keycards have no body: go by where he looks
+		var card: Node3D = cards[colour]["card"]
+		var to := card.global_position - cam.global_position
+		if card.visible and to.length() < CARD_AIM_RANGE and to.normalized().dot(-cam.global_transform.basis.z) > 0.97:
+			var q := PhysicsRayQueryParameters3D.create(cam.global_position, card.global_position, 1)
+			q.exclude = [player_node.get_rid()]
+			if get_world_3d().direct_space_state.intersect_ray(q).is_empty():
+				return cards[colour]["root"].get_meta("card_holder")
+	return null
+
+# ---------- the Runner hears the Handlers only through their desk mics ----------
+func _on_handler_at(id: int, pos: Vector3, _yaw: float, _pitch: float, mode: int, _crouch: bool, desk: int) -> void:
+	var d := clampi(desk, 0, RoomScript.DESKS.size() - 1)
+	var info: Dictionary = RoomScript.DESKS[d]
+	if mode != RoomScript.Mode.WALK:   # seated: he is in that desk's chair
+		pos = (info["pos"] as Vector3) + Basis(Vector3.UP, deg_to_rad(info["yaw"])) * RoomScript.AVATAR_SEAT
+	_at_handler[id] = {"pos": pos, "desk": d}
+
+func _voice_gain(id: int) -> Variant:
+	if won or not _at_handler.has(id):   # the heist is over: everybody is heard again
+		return null if won else 0.0
+	var ids: Array = sabotage.handlers()
+	for n in ids.size():
+		if sabotage.active(sabotage.MIC, n) == null:
+			_dead_mics.erase(n)
+		elif not _dead_mics.has(n) and _at_handler.has(ids[n]):
+			_dead_mics[n] = _at_handler[ids[n]]["desk"]
+	return Prox.heard(_at_handler[id]["pos"], RoomScript.DESKS, _dead_mics.values())
+
+# ---------- the Runner's items ----------
+# a throwable thing he is looking at
+func _aimed_item() -> Variant:
+	if carry == null or player_node == null:
+		return null
+	var cam: Camera3D = player_node.camera
+	var q := PhysicsRayQueryParameters3D.create(cam.global_position, cam.global_position - cam.global_transform.basis.z * 2.5, 1 | CarryScript.ITEM_LAYER)
+	q.exclude = [player_node.get_rid()]
+	var hit := get_world_3d().direct_space_state.intersect_ray(q)
+	return hit["collider"] if not hit.is_empty() and hit["collider"] is CarryScript.Item else null
+
+func _unhandled_key_input(event: InputEvent) -> void:
+	if inventory == null or won or Net.menu_open or not event.pressed or event.echo:
+		return
+	if (is_runner and player_node.input_locked) or (not is_runner and room.mode != room.Mode.WALK):
+		return
+	for i in Items.BAG_SIZE:
+		if Keys.pressed(event, "item%d" % (i + 1)) and inventory.bag[i] != "":
+			inventory.selected = -1 if inventory.selected == i else i
+			if inventory.selected >= 0 and carry != null and carry.mine() >= 0:
+				carry.put_back()
+			get_viewport().set_input_as_handled()
+
+# a left click (player.gd asks first). Doors, boxes and the treasure come before whatever is in his hand.
+func use_click() -> bool:
+	if inventory == null or won:
+		return false
+	var ray: RayCast3D = player_node.interact_ray
+	ray.force_raycast_update()
+	var hit = ray.get_collider()
+	if hit != null and (hit.has_method("interact") or hit.is_in_group("hiding_box")):
+		return false
+	if inventory.selected >= 0:
+		_use_selected()
+		return true
+	if carry == null:
+		return false
+	var thing = _aimed_item()
+	if thing != null and thing.holder == 0:
+		carry.take(carry.items.find(thing))
+		return true
+	if carry.mine() >= 0:
+		carry.put_back()
+		return true
+	return false
+
+# a Handler's click while walking (handler_room.gd); true = the item was used
+func use_handler() -> bool:
+	if inventory == null or won or inventory.selected < 0:
+		return false
+	_use_selected()
+	return true
+
+func _use_selected() -> void:
+	var slot: int = inventory.selected
+	var id: String = inventory.bag[slot]
+	if id == "" or prepping:   # (not wasted while he waits in the elevator)
+		return
+	if Items.get_item(id)["who"] != ("Runner" if is_runner else "Handler"):
+		return
+	var index := 0
+	for i in Items.LIST.size():
+		if Items.LIST[i]["id"] == id:
+			index = i
+	if id == "dart":
+		var target := _aimed_guard()
+		if target < 0:
+			return   # (not wasted on a wall)
+		_item_effect_dart(target)
+	inventory.bag[slot] = ""
+	inventory.selected = -1
+	Net.session_use_item(slot)
+	_item_effect(index)
+	Net.send_event("use_item", float(index))
+
+func _item_effect_dart(target: int) -> void:
+	if multiplayer.is_server():
+		guards[target].knock_out(guards[target].DART_TIME)
+	else:
+		Net.send_event("dartguard", float(target))
+
+# runs on every machine
+func _item_effect(index: int) -> void:
+	if index < 0 or index >= Items.LIST.size():
+		return
+	var spot: Vector3 = runner_pos if not is_runner else player_node.global_position
+	match str(Items.LIST[index]["id"]):
+		"energy":
+			if is_runner:
+				player_node.boost_left = Items.ENERGY_TIME
+		"smoke":
+			smoke_left = Items.SMOKE_TIME
+			Items.puff(self, spot, Color(0.7, 0.72, 0.75, 0.55), 0.7, 9, Items.SMOKE_TIME)
+		"lozenge":
+			lozenge_left = Items.LOZENGE_TIME
+		"chicken":
+			Items.puff(self, spot, Color(1.0, 0.85, 0.15), 0.14, 1, Items.CHICKEN_DELAY + 2.0)
+			if multiplayer.is_server():
+				get_tree().create_timer(Items.CHICKEN_DELAY).timeout.connect(func():
+					if is_inside_tree() and not won:
+						rush_nearest(spot))
+		"bribe":
+			if multiplayer.is_server():
+				add_alarm(-mini(1, alarm))
+		"fixkit":
+			if multiplayer.is_server():
+				sabotage.fix_all()
+		"skipper":
+			if hacker_view != null:
+				for i in hacker_view.charged.size():
+					hacker_view.charged[i] = true
+				hacker_view._refresh()
+		"minutes":
+			clock -= Items.EXTRA_TIME
+		"jammer":
+			if multiplayer.is_server():
+				for g in gates.gates.size():
+					gates.request_off(g)
+
+# the guard nearest to the middle of the screen that can be seen, -1 = none
+func _aimed_guard() -> int:
+	var cam: Camera3D = player_node.camera
+	var origin := cam.global_position
+	var fwd := -cam.global_transform.basis.z
+	var best := -1
+	var best_dot: float = cam_system.ROCK_CONE_COS
+	for i in guards.size():
+		var g = guards[i]
+		var to: Vector3 = g.global_position + Vector3(0, 1.4, 0) - origin
+		var dist := to.length()
+		if g.state == g.State.KNOCKED or dist > cam_system.ROCK_RANGE or dist < 0.5 or fwd.dot(to / dist) < best_dot:
+			continue
+		var q := PhysicsRayQueryParameters3D.create(origin, origin + to - to / dist * 0.3, 1, [player_node.get_rid()])
+		if get_world_3d().direct_space_state.intersect_ray(q).is_empty():
+			best = i
+			best_dot = fwd.dot(to / dist)
+	return best
+
+func _update_items(delta: float) -> void:
+	smoke_left = maxf(smoke_left - delta, 0.0)
+	lozenge_left = maxf(lozenge_left - delta, 0.0)
+	if inventory == null:
+		return
+	var bag: Array = SessionScript.hands(Net.session, multiplayer.get_unique_id())
+	inventory.bag = bag.duplicate()
+	if inventory.selected >= 0 and bag[inventory.selected] == "":
+		inventory.selected = -1
+	var parts: Array = []
+	var role := "Runner" if is_runner else "Handler"
+	if inventory.selected >= 0:
+		var it := Items.get_item(bag[inventory.selected])
+		parts.append("Click to use the %s" % it["name"] if it["who"] == role else "%s: only the %s can use it" % [it["name"], it["who"]])
+	for t in [["Energy", player_node.boost_left if is_runner else 0.0], ["Smoke", smoke_left], ["Lozenge", lozenge_left]]:
+		if t[1] > 0.0:
+			parts.append("%s %d s" % [t[0], ceili(t[1])])
+	inventory.status = "   |   ".join(PackedStringArray(parts))
+	if not is_runner:
+		inventory.visible = room.mode == room.Mode.WALK and not won
+		room.holding_item = bag[inventory.selected] if inventory.selected >= 0 and inventory.visible else ""
+		if inventory.selected >= 0 and carry != null and room.carry.mine() >= 0:
+			room.carry.put_back()
+		return
+	var want := -1
+	if inventory.selected >= 0 and not player_node.phone.is_open and player_node.hiding_box == null:
+		for i in Items.LIST.size():
+			if Items.LIST[i]["id"] == bag[inventory.selected]:
+				want = i
+	if want != held_item:
+		held_item = want
+		Net.send_event("hold_item", float(want))
+
+# the item in the Runner's hand: in his own view, and on the Handlers' copy of him (feed and cameras)
+func _show_held() -> void:
+	if held_item != _held_shown:
+		_held_shown = held_item
+		if _held_node != null:
+			_held_node.queue_free()
+			_held_node = null
+		if held_item >= 0 and held_item < Items.LIST.size():
+			_held_node = Items.visual(Items.LIST[held_item]["id"])
+			add_child(_held_node)
+	var cam: Camera3D = null
+	if player_node != null:
+		cam = player_node.camera
+	elif ghost != null:
+		cam = ghost.camera
+	if _held_hand != null:
+		_held_hand.visible = _held_node != null
+	if _held_node == null or cam == null:
+		return
+	var view := cam.global_transform.orthonormalized()
+	var at: Vector3 = view * HELD_AT
+	_held_node.global_transform = Transform3D(view.basis, at + view.basis.y * 0.1)
+	if player_node != null:
+		if _held_hand == null:
+			_held_hand = carry._model_hand()
+			add_child(_held_hand)
+		_held_hand.global_transform = Transform3D(view.basis, at)
+	elif ghost.rig != null:
+		(ghost.rig.parts["Hand_R"] as Node3D).global_position = at

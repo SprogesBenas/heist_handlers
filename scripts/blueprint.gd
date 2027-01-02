@@ -8,6 +8,12 @@ var cols := 0
 var rows := 0
 var pipes: Array = []
 var seed_value := 0
+var gate_marks: Array = []   # the level's GATES
+var lock_marks := {}         # door cell -> lock colour
+
+func set_marks(gates: Array, locks: Dictionary) -> void:
+	gate_marks = gates
+	lock_marks = locks
 var cams: Dictionary = {}      # camera number -> cell
 var cam_facing: Array = []     # "N" / "E" / "S" / "W" for camera 1, 2, 3...
 
@@ -203,8 +209,20 @@ func _draw() -> void:
 		draw_line(g + Vector2(-rad, rad) * 0.6, g + Vector2(rad, -rad) * 0.6, line, 3.0)
 		draw_string(ThemeDB.fallback_font, g + Vector2(rad + 6.0, 6.0), "TARGET", HORIZONTAL_ALIGNMENT_LEFT, -1, 18, line)
 
+	# laser gates (dashed red) and locked doors (their colour and first letter)
+	for gm in gate_marks:
+		var half := Vector2(float(gm["len"]) / 4.0, 0.0) if int(gm["axis"]) == 0 else Vector2(0.0, float(gm["len"]) / 4.0)
+		var at: Vector2 = gm["pos"]
+		draw_dashed_line(origin + _tf(at - half) * s, origin + _tf(at + half) * s, Color(1.0, 0.25, 0.25), 4.0, s * 0.3)
+	for cell in lock_marks:
+		var lp := origin + _tf(Vector2(cell.x + 0.5, cell.y + 0.5)) * s
+		var col := Color(0.2, 0.9, 0.35) if lock_marks[cell] == "green" else Color(0.3, 0.6, 1.0)
+		draw_circle(lp, s * 0.45, col)
+		draw_string(ThemeDB.fallback_font, lp + Vector2(-s * 0.45, 5.0), str(lock_marks[cell]).left(1).to_upper(), HORIZONTAL_ALIGNMENT_CENTER, s * 0.9, 16, Color.BLACK)
+
 	# the numbered cameras
-	var face_dirs := {"N": Vector2(0, -1), "E": Vector2(1, 0), "S": Vector2(0, 1), "W": Vector2(-1, 0)}
+	var face_dirs := {"N": Vector2(0, -1), "E": Vector2(1, 0), "S": Vector2(0, 1), "W": Vector2(-1, 0),
+		"NE": Vector2(0.7, -0.7), "NW": Vector2(-0.7, -0.7), "SE": Vector2(0.7, 0.7), "SW": Vector2(-0.7, 0.7)}
 	for n in cams:
 		var cell: Vector2i = cams[n]
 		var centre := Vector2(cell.x + 0.5, cell.y + 0.5)

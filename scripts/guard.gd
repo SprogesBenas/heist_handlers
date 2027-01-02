@@ -25,7 +25,15 @@ const CATCH_DIST := 1.3
 const LOOK_TIME := 2.5
 const PULL_DIST := 1.7          # how close he gets to a hiding box before he pulls the Runner out
 const PULL_TIME := 0.8          # seconds he spends pulling the Runner out of the box
-const KNOCK_TIME := 8.0         # seconds he lies on the floor after a rock hit him
+const KNOCK_TIME := 1.5         # seconds he lies on the floor after a rock or a thrown thing: he is up at once
+const DART_TIME := 14.0         # ... after a sleep dart
+const ALERT_MAX := 3            # every knock-down makes him more wary, up to this many times
+const ALERT_SEE := 0.35         # per level: suspicion fills this much faster
+const ALERT_FLOOR := 0.15       # per level: his suspicion never drains below this
+const CHASE_MEMORY := 2.5       # seconds after losing sight that he still knows where the Runner went
+const CHASE_GIVE_UP := 6.0      # seconds without sight before he stops chasing
+const DOOR_SIGHT := 14.0        # he notices an open door this far away
+const DOOR_SEARCH_TIME := 6.0   # seconds he searches the room behind it
 const EYE_HEIGHT := 2.0         # where his eyes are (the model is 1.5x the Runner: his head is about 2 m up)
 
 var authority := true
@@ -35,6 +43,9 @@ var map: Array = []
 var door_cells: Dictionary = {}
 var waypoints: Array = []
 var state := State.PATROL
+var alert := 0                  # how many times he has been knocked down (capped)
+var _checked := {}              # door cell -> time until he ignores it again
+var _door_search := false       # on his way to search behind an open door
 var path: Array = []
 var wp_index := 0
 var knock_timer := 0.0          # while > 0 he is knocked out
@@ -131,6 +142,8 @@ func knock_out(seconds := KNOCK_TIME) -> void:
 	if not authority or state == State.KNOCKED:
 		return
 	state = State.KNOCKED
+	alert = mini(alert + 1, ALERT_MAX)
+	_door_search = false
 	knock_timer = seconds
 	path = []
 	suspicion = 0.0
@@ -140,6 +153,7 @@ func investigate(pos: Vector3) -> void:
 	if state == State.KNOCKED:
 		return
 	pause_timer = 0.0
+	_door_search = false
 	state = State.INVESTIGATE
 	path = _bfs(_cell_of(global_position), _cell_of(pos))
 	look_timer = 3.0
@@ -203,12 +217,13 @@ func _physics_process(delta: float) -> void:
 		knock_timer -= delta
 		_follow_ragdoll(delta)
 		if knock_timer <= 0.0:
-			state = State.PATROL
-			suspicion = 0.0
+			# back on his feet, on edge: he looks around before going on
+			suspicion = ALERT_FLOOR * alert + 0.15
 			lost_time = 0.0
-			pause_timer = 1.0
+			path = []
+			state = State.INVESTIGATE
+			look_timer = 3.0
 			building.radio(8, guard_id + 1, 0)   # "what happened?"
-			_set_patrol_path()
 		return
 
 	# did he just step out of a doorway?
@@ -220,15 +235,15 @@ func _physics_process(delta: float) -> void:
 
 	var rp: Vector3 = building.runner_pos
 	var light: bool = building.runner_light
-	var vis := 0.0 if calm else _visibility(rp, light)
+	var vis := 0.0 if calm or building.smoke_left > 0.0 else _visibility(rp, light)
 	if vis > 0.0:
 		# faster when the Runner is close, and up to 2x faster as the alarm rises
 		var alarm_mult: float = 1.0 + building.alarm_fraction()
-		suspicion = minf(suspicion + delta / SEE_TIME * vis * alarm_mult, 1.0)
+		suspicion = minf(suspicion + delta / SEE_TIME * vis * alarm_mult * (1.0 + ALERT_SEE * alert), 1.0)
 		last_known = rp
 		lost_time = 0.0
 	else:
-		suspicion = maxf(suspicion - delta / SUSPICION_DECAY, 0.0)
+		suspicion = maxf(suspicion - delta / SUSPICION_DECAY, ALERT_FLOOR * alert)
 		lost_time += delta
 
 	if not calm:
@@ -239,6 +254,8 @@ func _physics_process(delta: float) -> void:
 		State.PATROL:
 			if suspicion >= 1.0:
 				_start_chase()
+			elif not calm and _spot_open_door():
+				pass
 			elif pause_timer > 0.0:
 				pause_timer -= delta
 				if peek_room >= 0:
@@ -265,9 +282,15 @@ func _physics_process(delta: float) -> void:
 				look_timer -= delta
 				target_yaw += delta * 1.5
 				if look_timer <= 0.0:
+					_door_search = false
 					state = State.PATROL
 					_set_patrol_path()
 		State.CHASE:
+			if building.runner_hidden:   # into a box out of his sight: he does not know which
+				_give_up_in_the_open()
+				return
+			if lost_time > 0.0 and lost_time < CHASE_MEMORY:
+				last_known = rp   # he heard which way the steps went
 			if _clear_line(global_position, last_known):
 				# straight at him (or at the spot he was last seen)
 				path.clear()
@@ -281,7 +304,7 @@ func _physics_process(delta: float) -> void:
 				_follow_path(delta, speed)
 			if not building.runner_hidden and global_position.distance_to(rp) < CATCH_DIST:
 				building.on_runner_caught()
-			elif lost_time > 4.0:
+			elif lost_time > CHASE_GIVE_UP:
 				building.radio(5, guard_id + 1, building.nearest_door_id(last_known))   # "lost him"
 				investigate(last_known)
 		State.ARREST:
@@ -310,6 +333,58 @@ func _physics_process(delta: float) -> void:
 					arrest_timer += delta
 					if arrest_timer >= PULL_TIME:
 						building.on_runner_caught()
+
+# lost him into a hiding place: walk to the middle of the room (or stop short in the hall), look around, go back
+func _give_up_in_the_open() -> void:
+	var goal := _cell_of(last_known)
+	var room: int = room_of.get(goal, -1)
+	if room >= 0:
+		var middle := Vector2.ZERO
+		var cells: Array = []
+		for c in room_of:
+			if room_of[c] == room and _walkable(c):
+				cells.append(c)
+				middle += Vector2(c)
+		middle /= maxf(cells.size(), 1.0)
+		for c in cells:
+			if Vector2(c).distance_to(middle) < Vector2(goal).distance_to(middle):
+				goal = c
+	building.radio(5, guard_id + 1, building.nearest_door_id(last_known))   # "lost him"
+	investigate(_cell_pos(goal))
+	if room < 0 and path.size() > 2:
+		path = path.slice(0, path.size() - 2)
+	look_timer = 4.0
+
+# patrolling, he sees a door standing open: search the room behind it (leaving it, he shuts it: _left_door)
+func _spot_open_door() -> bool:
+	var now := Time.get_ticks_msec() / 1000.0
+	var here := _cell_of(global_position)
+	var eye := global_position + Vector3(0, EYE_HEIGHT, 0)
+	for dc in door_cells:
+		var door = door_cells[dc]
+		if not door.is_open or door.get_meta("by_guard", false) or now < float(_checked.get(dc, 0.0)):
+			continue
+		var at := _cell_pos(dc) + Vector3(0, 1.4, 0)
+		var to := at - eye
+		var flat := Vector3(to.x, 0.0, to.z)
+		if flat.length() > DOOR_SIGHT or flat.length() < 0.1 or (-global_transform.basis.z).dot(flat.normalized()) < 0.4:
+			continue
+		var q := PhysicsRayQueryParameters3D.create(eye, at)
+		q.exclude = [door.get_rid()]
+		if not get_world_3d().direct_space_state.intersect_ray(q).is_empty():
+			continue
+		var side := Vector2i(signi(int(round(door.room_dir.x))), signi(int(round(door.room_dir.z))))
+		var inside: Vector2i = dc + side
+		if side == Vector2i.ZERO or not _walkable(inside) or room_of.get(here, -1) == room_of.get(inside, -2):
+			continue
+		if _walkable(inside + side) and not door_cells.has(inside + side):
+			inside += side
+		_checked[dc] = now + 40.0
+		investigate(_cell_pos(inside))
+		_door_search = true
+		look_timer = DOOR_SEARCH_TIME
+		return true
+	return false
 
 func _speed() -> float:
 	var f := WANDER_FACTOR
@@ -471,6 +546,7 @@ func _follow_path(delta: float, speed: float) -> bool:
 			return false   # the Hacker is holding this door shut: wait for it
 		if not door.is_open:
 			door.interact(global_position, true)   # guards have keys
+			door.set_meta("by_guard", true)
 	var target := _cell_pos(next)
 	var to := target - global_position
 	to.y = 0.0

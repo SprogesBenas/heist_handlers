@@ -10,15 +10,7 @@ const ABILITIES := [
 	{"name": "RING PHONE", "info": "Call a number: the phone rings in its room", "kind": "phone"},
 ]
 const MAX_LOG := 14
-const WORDS := ["BANANA", "OCTOPUS", "SPREADSHEET", "PLUMBING", "KAZOO", "WALRUS", "STAPLER", "CROISSANT", "TROMBONE", "ALGEBRA"]
-const ABSURD := [
-	"Your mouse movements are suspiciously smooth.",
-	"Our records show you might be a very advanced toaster.",
-	"Please confirm you are a human and not a human-shaped robot.",
-	"This captcha was designed by a committee of squirrels.",
-	"Robots are not allowed to open doors. Humans are. Allegedly.",
-	"Fun fact: you have 3 seconds before the guard gets bored.",
-]
+const Captcha := preload("res://scripts/captcha.gd")
 
 var building
 var rooms: Array = []
@@ -28,8 +20,7 @@ var status := Label.new()
 var side_panel := PanelContainer.new()
 var side_box := VBoxContainer.new()
 var token := 0
-var expected := ""
-var answer_edit := LineEdit.new()
+var captcha: Control
 var result_label := Label.new()
 var _main_vp: Viewport
 var phones: Array = []                 # the phone numbers (he doesn't know which room is which)
@@ -134,6 +125,8 @@ func _refresh() -> void:
 
 func _clear_side() -> void:
 	token += 1
+	if is_instance_valid(captcha):
+		captcha.queue_free()
 	for c in side_box.get_children():
 		c.queue_free()
 
@@ -290,71 +283,19 @@ func _label(text: String, size: int) -> Label:
 	side_box.add_child(l)
 	return l
 
-# ---------- the absurd captcha ----------
+# ---------- the absurd captcha (captcha.gd) ----------
 func _start_captcha(i: int) -> void:
-	var my := token
-	_label("ARE YOU HUMAN?  (charging %s)" % ABILITIES[i]["name"], 26)
-	_label(ABSURD[randi() % ABSURD.size()], 18)
-	var prompt := _label("", 22)
-	var challenge := _label("", 48)
-	answer_edit = LineEdit.new()
-	answer_edit.add_theme_font_size_override("font_size", 28)
-	answer_edit.text_submitted.connect(_on_submit.bind(i))
-	side_box.add_child(answer_edit)
-	result_label = _label("", 20)
-	var cancel := Button.new()
-	cancel.text = "Cancel"
-	cancel.pressed.connect(_close_side)
-	side_box.add_child(cancel)
+	side_panel.visible = false
+	captcha = Captcha.new()
+	captcha.position = Vector2(480, 100)
+	captcha.passed.connect(_on_captcha_passed.bind(i))
+	add_child(captcha)
 
-	match randi() % 3:
-		0:
-			var w: String = WORDS[randi() % WORDS.size()]
-			var shown := ""
-			for k in w.length():
-				shown += (w[k] if randi() % 2 == 0 else w[k].to_lower()) + " "
-			prompt.text = "Type this word BACKWARDS, in lowercase:"
-			challenge.text = shown
-			var rev := ""
-			for k in range(w.length() - 1, -1, -1):
-				rev += w[k]
-			expected = rev.to_lower()
-			answer_edit.grab_focus()
-		1:
-			var a := randi_range(3, 12)
-			var b := randi_range(3, 12)
-			var c := randi_range(2, 9)
-			prompt.text = "Solve this. Yes, by hand:"
-			challenge.text = "%d x %d - %d" % [a, b, c]
-			expected = str(a * b - c)
-			answer_edit.grab_focus()
-		_:
-			var n := "%05d" % randi_range(10000, 99999)
-			prompt.text = "Memorize this number. You have 2 seconds."
-			challenge.text = n
-			expected = n
-			answer_edit.editable = false
-			await get_tree().create_timer(2.0).timeout
-			if token != my:
-				return   # the panel was closed or replaced while he was memorizing
-			challenge.text = "?????"
-			prompt.text = "Now type it."
-			answer_edit.editable = true
-			answer_edit.grab_focus()
-
-func _on_submit(text: String, i: int) -> void:
-	if text.strip_edges().to_lower() == expected.to_lower():
-		charged[i] = true
-		Net.send_desk_data("charge", [i, true])
-		_refresh()
-		_close_side()
-	else:
-		result_label.text = "Robot detected. Here's a new one."
-		var my := token
-		await get_tree().create_timer(0.8).timeout
-		if is_inside_tree() and token == my:
-			_clear_side()
-			_start_captcha(i)
+func _on_captcha_passed(i: int) -> void:
+	charged[i] = true
+	Net.send_desk_data("charge", [i, true])
+	_refresh()
+	_close_side()
 
 func _exit_tree() -> void:
 	if is_instance_valid(_main_vp):

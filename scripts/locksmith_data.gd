@@ -31,9 +31,11 @@ const DEFAULT_APPS := [
 	{"id": "photo", "name": "Photos"},
 	{"id": "web", "name": "Company Website"},
 ]
-const DEFAULT_INTRO := "Every locked door now has a keypad, and nobody wrote the codes down. Dig through the old files and work out the code of each door below. The files tell you PART of a code. Search for a room name to find the files about its door. The Runner can tell you which keys on a keypad are worn out: those digits are in the code."
+const DEFAULT_INTRO := "Doors of one colour share one code. Somewhere in these files is the whole code for each colour: search for the colour. A keycard of that colour opens the same doors, if the Runner finds it first."
+const OLD_INTRO := "Every locked door now has a keypad, and nobody wrote the codes down. Dig through the old files and work out the code of each door below. The files tell you PART of a code. Search for a room name to find the files about its door. The Runner can tell you which keys on a keypad are worn out: those digits are in the code."
 
-var codes := {}      # door id -> "4558"
+var codes := {}      # door id -> "4558" (all doors of one lock colour share a code)
+var door_colour := {}   # door id -> "green" / "blue"
 var worn := {}       # door id -> [4, 5, 8]   the digits whose keys are worn out
 var rooms := {}
 var colors := {}     # door id -> plaque colour (filled in by the building)
@@ -47,7 +49,8 @@ var apps: Array = []
 var intro := ""
 var _all: PackedStringArray = PackedStringArray()
 
-func generate(seed_value: int, door_rooms: Dictionary, level: Dictionary) -> void:
+func generate(seed_value: int, door_rooms: Dictionary, level: Dictionary, locks: Dictionary = {}) -> void:
+	door_colour = locks
 	var rng := RandomNumberGenerator.new()
 	if seed_value == 0:
 		rng.randomize()
@@ -60,31 +63,21 @@ func generate(seed_value: int, door_rooms: Dictionary, level: Dictionary) -> voi
 
 	var used := {}
 	var ids: Array = door_rooms.keys()
+	var by_colour := {}
 	for id in ids:
 		rooms[id] = door_rooms[id]
-		var code := ""
-		while code == "" or used.has(code) or _digit_set(code).length() < 2:
-			code = _all[rng.randi_range(0, 9999)]
-		used[code] = true
-		codes[id] = code
-		var w: Array = []
-		for ch in _digit_set(code):
-			w.append(int(ch))
-		worn[id] = w
-		# notebook fallback (nobody plays the Locksmith). If a digit appears more than once in the code, the notebook shows where
-		# (5715 -> "5 _ _ 5"): with the worn keys that leaves only a few orders to try. Otherwise two random places are readable.
-		var show: Array = _repeated_places(code)
-		if show.is_empty():
-			var keep := [0, 1, 2, 3]
-			_shuffle(keep, rng)
-			show = keep.slice(0, 2)
-		var chars := PackedStringArray()
-		for p in 4:
-			chars.append(code[p] if show.has(p) else "_")
-		partial[id] = " ".join(chars)
+		var colour: String = door_colour.get(id, "green")
+		if not by_colour.has(colour):
+			var code := ""
+			while code == "" or used.has(code):
+				code = _all[rng.randi_range(0, 9999)]
+			used[code] = true
+			by_colour[colour] = {"code": code, "door": id}
+		codes[id] = by_colour[colour]["code"]
+		worn[id] = []   # (no worn keys: the code is found on the computer, whole)
 	order = ids.duplicate()
 	_shuffle(order, rng)
-	_make_docs(rng, level, used)
+	_make_docs(rng, level, used, by_colour)
 
 # the places of the digit that is in the code most often, if it is in it more than once (5715 -> [0, 3]); otherwise []
 func _repeated_places(code: String) -> Array:
@@ -103,7 +96,7 @@ func _repeated_places(code: String) -> Array:
 	return out
 
 # ---------- documents ----------
-func _make_docs(rng: RandomNumberGenerator, level: Dictionary, used: Dictionary) -> void:
+func _make_docs(rng: RandomNumberGenerator, level: Dictionary, used: Dictionary, by_colour: Dictionary) -> void:
 	docs.clear()
 	var people_pool: Dictionary = level.get("PEOPLE", {})
 	var app_ids: Array = []
@@ -112,20 +105,15 @@ func _make_docs(rng: RandomNumberGenerator, level: Dictionary, used: Dictionary)
 
 	_make_phones(rng, people_pool, app_ids)   # first, so the people who own a phone are not used as "someone else" in other files
 
-	var full_id := -1
-	if order.size() >= 3 and rng.randf() < FULL_CODE_CHANCE:
-		full_id = order[rng.randi_range(0, order.size() - 1)]
-
-	for id in order:
-		var room: String = rooms[id]
-		var clues: Array = [{"k": "full", "n": codes[id]}] if id == full_id else _plan_clues(id, rng)
-		plans[id] = clues
-		for c in clues:
-			var vars := _vars(room, people_pool, rng)
-			vars["n"] = c.get("n", "")
-			vars["d"] = c.get("d", "")
-			vars["ord"] = ORDINALS[c["p"]] if c.has("p") else ""
-			_add_doc(CLUE_TEXT[c["k"]], app_ids, vars, rng)
+	# from here on the list is per lock colour: one file with the whole code for each
+	order = []
+	for colour in by_colour:
+		var id: int = by_colour[colour]["door"]
+		order.append(id)
+		rooms[id] = str(colour).to_upper()
+		var vars := _vars(rooms[id], people_pool, rng)
+		vars["n"] = codes[id]
+		_add_doc(CLUE_TEXT["full"], app_ids, vars, rng)
 
 	# filler: everyday files that name the room but say nothing about its code
 	var fillers: Array = []

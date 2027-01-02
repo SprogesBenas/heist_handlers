@@ -381,11 +381,60 @@ func next_roles() -> Dictionary:
 # (the host picks the level there and starts the heist). The money and the items the team bought stay.
 func leave_shop() -> void:
 	if multiplayer.is_server() and SessionScript.is_active(session):
-		_sync_session.rpc(SessionScript.next_heist(session))
+		_sync_session.rpc(SessionScript.return_all(SessionScript.next_heist(session)))
 		_sync_roles.rpc(next_roles())
 		_back_to_lobby.rpc()
 
+# items: take from the stash, give back, use up
+func session_buy_item(id: String) -> void:
+	if multiplayer.is_server() and SessionScript.is_active(session):
+		var n := SessionScript.buy_item(session, id)
+		if n != session:
+			_sync_session.rpc(n)
+
+func session_take(item: String) -> void:
+	_ask_items("take", item)
+
+func session_give(slot: int) -> void:
+	_ask_items("give", slot)
+
+func session_use_item(slot: int) -> void:
+	_ask_items("use", slot)
+
+func _ask_items(what: String, arg: Variant) -> void:
+	if multiplayer.is_server():
+		_items(what, arg)
+	elif is_online():
+		_items.rpc_id(1, what, arg)
+
+@rpc("any_peer", "reliable")
+func _items(what: String, arg: Variant) -> void:
+	if not multiplayer.is_server() or not SessionScript.is_active(session):
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if id == 0:
+		id = multiplayer.get_unique_id()
+	var n := session
+	match what:
+		"take":
+			n = SessionScript.take(session, id, str(arg))
+		"give":
+			n = SessionScript.empty_slot(session, id, int(arg), true)
+		"use":
+			n = SessionScript.empty_slot(session, id, int(arg), false)
+	if n != session:
+		_sync_session.rpc(n)
+
+# the Runner was caught (host)
+func session_lose_runner() -> void:
+	if multiplayer.is_server() and SessionScript.is_active(session):
+		for id in roles:
+			if roles[id] == "Runner":
+				_sync_session.rpc(SessionScript.lose(session, id))
+
 func return_to_lobby() -> void:
+	if multiplayer.is_server() and SessionScript.is_active(session):
+		_sync_session.rpc(SessionScript.return_all(session))
 	if multiplayer.is_server():
 		_back_to_lobby.rpc()
 
@@ -407,7 +456,7 @@ func send_desk_data(kind: String, data: Variant) -> void:
 
 @rpc("any_peer", "reliable")
 func _desk_data(kind: String, data: Variant) -> void:
-	if roles.get(multiplayer.get_remote_sender_id(), "Runner") != "Runner":
+	if players.has(multiplayer.get_remote_sender_id()):
 		desk_data.emit(kind, data)
 
 func send_phone_frame(bytes: PackedByteArray) -> void:
@@ -550,7 +599,7 @@ func _talk(level: float) -> void:
 @rpc("any_peer", "unreliable")
 func _handler_pose(pos: Vector3, yaw: float, pitch: float, mode: int, crouch: bool, desk: int) -> void:
 	var sender := multiplayer.get_remote_sender_id()
-	if roles.has(sender) and roles[sender] != "Runner":
+	if players.has(sender):   # (in the shop the Runner walks around too)
 		handler_pose.emit(sender, pos, yaw, pitch, mode, crouch, desk)
 
 @rpc("any_peer", "unreliable")

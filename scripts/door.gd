@@ -104,6 +104,7 @@ func interact(from_pos: Vector3 = Vector3.ZERO, force := false) -> void:
 
 # Used both locally and when a remote update arrives.
 func set_state(open: bool, side: float) -> void:
+	set_meta("by_guard", false)   # (guard.gd sets it again when a guard did it)
 	is_open = open
 	if tween:
 		tween.kill()

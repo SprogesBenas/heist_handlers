@@ -103,7 +103,7 @@ func close() -> void:
 # a wrong code: say so, but do NOT lock the keypad: the next code can be typed at once (the Runner is on the clock)
 func show_wrong() -> void:
 	lock_time = 0.0
-	info.text = "WRONG CODE. Try the next one."
+	info.text = "WRONG CODE. *beep*"
 	info.modulate = Color(1, 0.3, 0.3)
 	_refresh()
 

@@ -105,10 +105,10 @@ const GUARD_WAYPOINTS := [
 #   dir   = which way the room lies from the door (used for "locked from the hall side only")
 # ======================================================================
 const DOORS := {
-	Vector2i(12, 5): {"room": "ACCOUNTING", "color": Color(0.75, 0.2, 0.2), "dir": Vector3(-1, 0, 0)},
-	Vector2i(16, 9): {"room": "BREAK ROOM", "color": Color(0.2, 0.65, 0.3), "dir": Vector3(1, 0, 0)},
-	Vector2i(12, 19): {"room": "HR", "color": Color(0.2, 0.4, 0.85), "dir": Vector3(-1, 0, 0)},
-	Vector2i(16, 19): {"room": "EXECUTIVE OFFICE", "color": Color(0.5, 0.25, 0.7), "dir": Vector3(1, 0, 0)},
+	Vector2i(12, 5): {"room": "ACCOUNTING", "color": Color(0.6, 0.6, 0.62), "dir": Vector3(-1, 0, 0), "locked": false},
+	Vector2i(16, 9): {"room": "BREAK ROOM", "color": Color(0.6, 0.6, 0.62), "dir": Vector3(1, 0, 0), "locked": false},
+	Vector2i(12, 19): {"room": "HR", "color": Color(0.6, 0.6, 0.62), "dir": Vector3(-1, 0, 0), "locked": false},
+	Vector2i(16, 19): {"room": "EXECUTIVE OFFICE", "color": Color(0.15, 0.85, 0.25), "dir": Vector3(1, 0, 0), "locked": true, "lock": "green"},
 }
 
 # ======================================================================
@@ -221,3 +221,13 @@ const DECOYS := {
 		["Press release", "PRESS RELEASE\n\nWe are proud to announce a new coffee machine on the second floor."],
 	],
 }
+
+# ---------- laser gates, keycards and room cameras ----------
+# GATES: a wall of red beams across a corridor. "pos" is in cells, axis 0 = the beam runs east-west, len in metres.
+const GATES := [
+	{"pos": Vector2(14.5, 7.5), "axis": 0, "len": 6.0},
+]
+# CARDS: lock colour -> the cell its keycard lies in. A card opens every door of its colour.
+const CARDS := {"green": Vector2i(2, 16)}
+# cameras inside rooms (numbered after the corridor cameras)
+const ROOM_CAMS := [{"cell": Vector2i(1, 15), "facing": "SE"}, {"cell": Vector2i(26, 6), "facing": "SW"}]

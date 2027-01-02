@@ -8,10 +8,11 @@ extends Node
 # MUTING:    "muted" just means we stop sending. Later, game events (the mic-cable sabotage) call
 #            Voice.set_muted(true).
 #
-# Everyone hears everyone. Voice has nothing to do with the guards: they only react to Mic.loud_started,
+# PROXIMITY: the current scene sets "placer" (numbers: scripts/proximity.gd). Voice has nothing to do with the guards: they only react to Mic.loud_started,
 # which only the Runner's game listens to (see building.gd).
 
 const Codec := preload("res://autoload/voice_codec.gd")
+const Prox := preload("res://scripts/proximity.gd")
 
 const SHOW_TEST_BUTTON := false   # the mute test button + M key. The sabotage events mute the mic now (set to true to test muting by hand).
 const SETTINGS_PATH := "user://voice_settings.cfg"
@@ -32,7 +33,9 @@ var _pending := PackedFloat32Array()
 var _prev_packet := PackedByteArray()
 var _gate_hang := 0
 var _mic_hooked := false
-var _voices := {}    # peer_id -> {"player": AudioStreamPlayer, "pb": AudioStreamGeneratorPlayback, "cap": int}
+# func(peer_id) -> Vector3 (he is there: 3D sound), float (plain sound this loud, 0 = not heard) or null (plain, normal)
+var placer := Callable()
+var _voices := {}    # peer_id -> {"flat": line, "space": line}; line = {"player", "pb", "cap"}
 var _heard := {}     # peer_id -> {"t": msec of the last packet, "lvl": how loud (0..1)}: who is talking (the video call shows it)
 
 var _btn: Button
@@ -45,6 +48,27 @@ func _ready() -> void:
 func _process(_delta: float) -> void:
 	if not _mic_hooked:
 		_try_hook_mic()
+	for id in _voices:
+		_place(id)
+
+func _where(peer_id: int) -> Variant:
+	return placer.call(peer_id) if placer.is_valid() else null
+
+# volume and position of one speaker's two outputs; only the one in use ever gets sound pushed into it
+func _place(peer_id: int) -> void:
+	var at = _where(peer_id)
+	var v: Dictionary = _voices[peer_id]
+	var flat: AudioStreamPlayer = v["flat"]["player"]
+	var space: AudioStreamPlayer3D = v["space"]["player"]
+	var base := _peer_db(peer_id)
+	if at is Vector3:
+		space.global_position = at
+		space.volume_db = base
+		flat.volume_db = -80.0
+	else:
+		var gain: float = at if at is float else 1.0
+		flat.volume_db = -80.0 if gain <= 0.001 else base + linear_to_db(gain)
+		space.volume_db = -80.0
 
 # how loud somebody is talking right now, 0..1 (0 = silent). For yourself it is your own microphone.
 func talk_level(peer_id: int) -> float:
@@ -118,7 +142,8 @@ func _play(peer_id: int, samples: PackedFloat32Array) -> void:
 	_heard[peer_id] = {"t": Time.get_ticks_msec(), "lvl": clampf(sqrt(sum / samples.size()) * 6.0, 0.0, 1.0)}
 	if not _voices.has(peer_id):
 		_make_voice(peer_id)
-	var v: Dictionary = _voices[peer_id]
+	_place(peer_id)
+	var v: Dictionary = _voices[peer_id]["space" if _where(peer_id) is Vector3 else "flat"]
 	var pb: AudioStreamGeneratorPlayback = v["pb"]
 	var out_rate := AudioServer.get_mix_rate()
 	var frames := Codec.to_output(samples, out_rate, GAIN)
@@ -134,20 +159,28 @@ func _play(peer_id: int, samples: PackedFloat32Array) -> void:
 		pb.push_buffer(frames)
 
 func _make_voice(peer_id: int) -> void:
+	var space := AudioStreamPlayer3D.new()
+	space.unit_size = Prox.UNIT_SIZE
+	space.max_distance = Prox.MAX_DISTANCE
+	space.panning_strength = Prox.PANNING
+	space.max_db = 6.0
+	space.attenuation_filter_cutoff_hz = 20500.0   # no muffling with distance
+	_voices[peer_id] = {"flat": _make_line(AudioStreamPlayer.new()), "space": _make_line(space)}
+
+func _make_line(p: Node) -> Dictionary:
 	var gen := AudioStreamGenerator.new()
 	gen.mix_rate = AudioServer.get_mix_rate()
 	gen.buffer_length = GEN_BUFFER_SEC
-	var p := AudioStreamPlayer.new()
-	p.stream = gen
-	p.volume_db = _peer_db(peer_id)
+	p.set("stream", gen)
 	add_child(p)
-	p.play()
-	var pb: AudioStreamGeneratorPlayback = p.get_stream_playback()
-	_voices[peer_id] = {"player": p, "pb": pb, "cap": pb.get_frames_available()}
+	p.call("play")
+	var pb: AudioStreamGeneratorPlayback = p.call("get_stream_playback")
+	return {"player": p, "pb": pb, "cap": pb.get_frames_available()}
 
 func _on_peer_gone(peer_id: int) -> void:
 	if _voices.has(peer_id):
-		(_voices[peer_id]["player"] as Node).queue_free()
+		for line in _voices[peer_id].values():
+			(line["player"] as Node).queue_free()
 		_voices.erase(peer_id)
 
 # ---------- settings (saved to disk) ----------
@@ -222,15 +255,11 @@ func set_output_device(device: String) -> void:
 # how loud everybody sounds to you (0 - 2)
 func set_voice_volume(value: float) -> void:
 	voice_volume = clampf(value, 0.0, 2.0)
-	for id in _voices:
-		(_voices[id]["player"] as AudioStreamPlayer).volume_db = _peer_db(id)
 	_save_settings()
 
 # your own mix for one person (0 - 2); id is his peer id, pname his name (the setting is saved by name)
 func set_player_volume(id: int, pname: String, value: float) -> void:
 	player_volumes[pname] = value
-	if _voices.has(id):
-		(_voices[id]["player"] as AudioStreamPlayer).volume_db = _peer_db(id)
 
 func save_audio_settings() -> void:
 	_save_settings()

@@ -1,54 +1,44 @@
 extends Node
-# Phase 9: random sabotage events.
-#
-# One of these lives in every player's building.gd (Runner and Handlers).
-#  - The HOST also runs the director: every 30-60 s (divided by the level's EVENT_RATE) it picks a Handler and an event,
-#    never more than MAX_ACTIVE at once and never two at once on the same Handler.
-#  - EVERYONE keeps the log (for the end-of-heist replay) and, if the event is for them, applies it to their room.
-#
-# Messages (through Net.send_event, value = a whole number sent as a float):
-#   "sab"    serial * 100 + type * 10 + role_index   an event starts on that role
-#   "sabend" serial * 10 + (1 if it ended badly)      the Handler fixed it (or survived / was grounded)
-#
-# The effects themselves (mic cable, frozen monitor, power out, mom) live in handler_room.gd.
+# Random sabotage events. The HOST picks them; everybody is told ("sab") and shows what concerns him. Whoever fixes one
+# says so ("sabend"). Handler events happen in the shared room (handler_room.gd), Runner events in player.gd.
+# At most MAX_ACTIVE run at the same time. (Mom's visit is not back yet: it needs a new design for one shared room.)
 
-const MIC := 1
-const FREEZE := 2
-const POWER := 3
-const MOM := 4
-const LINDA := 5      # Aunt Linda calls: answer the phone and sit through the call (your mic is off)
-const HEAT := 6       # the PC overheats: mash any key to cool it down
-const FLICKER := 7    # Runner: the flashlight flickers
-const INVERT := 8     # Runner: migraine, the controls are inverted for a while
-const SNEEZE := 9     # Runner: a sneeze quick-time event (mash SPACE). If it fails a guard hears it
+signal started(type: int, target: int, serial: int)
+signal ended(type: int, target: int)
+
+const MIC := 1        # target = a Handler's number: his mic cable comes out (no sign, except the loose plug on a desk)
+const FREEZE := 2     # target = desk: the second monitor shows a frozen picture until it is switched off and on
+const POWER := 3      # the whole room goes dark: the breaker is in the fuse room
+const LINDA := 5      # target = a Handler: Aunt Linda calls, answer and sit through it
+const HEAT := 6       # target = desk: its PC overheats, hold the fan at it
+const FLICKER := 7    # Runner: the flashlight flickers (only while he uses it)
+const NAUSEA := 8     # Runner: the picture spins and he walks a bit crooked
+const SNEEZE := 9     # Runner: mash the key or a guard hears it
 
 const SessionScript := preload("res://scripts/session.gd")
-const EVENTS_ENABLED := false   # switched off while the shared Handler room is being built (some events need the old bedrooms)
-const ROLES := ["Navigator", "Eyes", "Locksmith", "Hacker", "Runner"]
-const RUNNER_TYPES := [FLICKER, INVERT, SNEEZE]
-const WEIGHTS := {MIC: 3.0, FREEZE: 3.0, POWER: 2.0, MOM: 2.0, LINDA: 2.0, HEAT: 2.0, FLICKER: 2.0, INVERT: 1.5, SNEEZE: 2.5}   # how often each one comes up
-const FIRST_DELAY_MIN := 15.0   # nothing happens in the first seconds, everybody is still getting ready: the first event comes after a random time between these
-const FIRST_DELAY_MAX := 40.0
-const INTERVAL_MIN := 30.0
-const INTERVAL_MAX := 60.0
-const MAX_ACTIVE := 2
+const RUNNER_TYPES := [FLICKER, NAUSEA, SNEEZE]
+const WEIGHTS := {MIC: 3.0, FREEZE: 3.0, POWER: 1.5, LINDA: 2.0, HEAT: 2.0, FLICKER: 2.0, NAUSEA: 1.5, SNEEZE: 2.0}
+const FIRST_DELAY_MIN := 15.0
+const FIRST_DELAY_MAX := 35.0
+const INTERVAL_MIN := 18.0
+const INTERVAL_MAX := 40.0
+const MAX_ACTIVE := 3
+const FEED_DESKS := [0, 1, 2]      # the Hacker's second monitor shows no feed
 const REPLAY_LINES := 8
 
-# TEMP while testing, each one hits YOU: numpad 1 mic muted, 2 frozen feed, 3 power out, 4 mom, 5 Aunt Linda, 6 overheating (Handlers);
-# 7 flickering flashlight, 8 inverted controls, 9 sneeze (the Runner).
-# Set to false before you give the game to playtesters.
+# TEMP while testing: numpad 1 mic, 2 frozen feed, 3 power, 5 Aunt Linda, 6 overheating (they hit you / your desk);
+# 7 flashlight, 8 nausea, 9 sneeze (the Runner). Set to false before giving the game to playtesters.
 const DEBUG_KEYS := true
-const DEBUG_MAP := {KEY_KP_1: MIC, KEY_KP_2: FREEZE, KEY_KP_3: POWER, KEY_KP_4: MOM, KEY_KP_5: LINDA, KEY_KP_6: HEAT, KEY_KP_7: FLICKER, KEY_KP_8: INVERT, KEY_KP_9: SNEEZE}
+const DEBUG_MAP := {KEY_KP_1: MIC, KEY_KP_2: FREEZE, KEY_KP_3: POWER, KEY_KP_5: LINDA, KEY_KP_6: HEAT, KEY_KP_7: FLICKER, KEY_KP_8: NAUSEA, KEY_KP_9: SNEEZE}
 
 var building: Node
 var room: Node            # handler_room.gd (null for the Runner)
 var my_role := ""
 var rate := 1.0
-var events: Array = []    # {serial, type, role, start, end, failed}
+var events: Array = []    # {serial, type, target, start, end, failed}
 var _t := 0.0
 var _next := randf_range(FIRST_DELAY_MIN, FIRST_DELAY_MAX)
 var _serial := 0
-var _last_type := 0
 var _ended := false
 
 func setup(b: Node, room_node: Node, role: String, event_rate: float) -> void:
@@ -58,9 +48,26 @@ func setup(b: Node, room_node: Node, role: String, event_rate: float) -> void:
 	rate = maxf(event_rate, 0.1)
 	Net.event_received.connect(_on_event)
 	if room != null:
-		room.sab_ended.connect(_on_room_ended)
+		room.attach_events(self)
 	elif building.player_node != null:
-		building.player_node.sab_ended.connect(_on_room_ended)   # the Runner's own events
+		building.player_node.sab_ended.connect(_on_player_ended)
+
+func handlers() -> Array:
+	var out: Array = []
+	for id in Net.roles:
+		if Net.roles[id] != "Runner":
+			out.append(id)
+	out.sort()
+	return out
+
+func active(type: int, target := -1) -> Variant:
+	for e in events:
+		if e["end"] < 0.0 and e["type"] == type and (target < 0 or e["target"] == target):
+			return e
+	return null
+
+func active_count() -> int:
+	return events.filter(func(e): return e["end"] < 0.0).size()
 
 func _process(delta: float) -> void:
 	if building == null:
@@ -70,165 +77,150 @@ func _process(delta: float) -> void:
 			_finish()
 		return
 	if building.prepping:
-		return   # no events while the team prepares
+		return
 	_t += delta
-	if Net.is_online() and multiplayer.is_server():
+	if multiplayer.is_server():
 		_next -= delta
 		if _next <= 0.0:
 			_next = randf_range(INTERVAL_MIN, INTERVAL_MAX) / rate
 			_try_fire()
 
-func _unhandled_input(event: InputEvent) -> void:
-	if not EVENTS_ENABLED or not DEBUG_KEYS or _ended:
-		return
-	if event is InputEventKey and event.pressed and not event.echo and DEBUG_MAP.has(event.physical_keycode):
-		var ri := ROLES.find(my_role)
-		var type: int = DEBUG_MAP[event.physical_keycode]
-		if ri != -1 and _active_for_role(ri) == null and RUNNER_TYPES.has(type) == (my_role == "Runner"):
-			_announce(type, ri, randi_range(1000, 9999))
+# the flashlight as this machine sees it (the Runner's own, or the copy of him)
+func _runner_light_on() -> bool:
+	var who: Node = building.player_node if building.player_node != null else building.get("ghost")
+	return who != null and who.get("flashlight") != null and who.flashlight.visible
 
-# ---------- the director (host only) ----------
-func _try_fire() -> void:
-	if not EVENTS_ENABLED:
-		return
-	if _active_count() >= MAX_ACTIVE:
-		return
-	var options: Array = []   # [type, role_index, weight]
-	var total := 0.0
-	var present: Array = Net.roles.values()
-	for ri in ROLES.size():
-		if not present.has(ROLES[ri]) or _active_for_role(ri) != null:
-			continue
-		for type in WEIGHTS:
-			if RUNNER_TYPES.has(type) != (ROLES[ri] == "Runner"):
-				continue   # Runner events only for the Runner, the rest only for Handlers
-			if type == FREEZE and ROLES[ri] == "Hacker":
-				continue   # the Hacker's second monitor has no Runner feed to freeze
-			var w: float = WEIGHTS[type]
+# everything that could happen now: [type, target, weight]
+func _options() -> Array:
+	var out: Array = []
+	var ids := handlers()
+	var has_runner: bool = Net.roles.values().has("Runner")
+	for type in WEIGHTS:
+		var targets: Array = []
+		if RUNNER_TYPES.has(type):
+			if has_runner and (type != FLICKER or _runner_light_on()):
+				targets = [0]
+		elif not ids.is_empty():
+			match type:
+				MIC, LINDA:
+					targets = range(ids.size())
+				FREEZE:
+					targets = FEED_DESKS
+				HEAT:
+					targets = range(4)
+				POWER:
+					targets = [0]
+		targets = targets.filter(func(x): return active(type, x) == null)
+		for x in targets:
+			var w: float = WEIGHTS[type] / targets.size()
 			if type == MIC:
-				w *= SessionScript.mic_weight_factor(Net.session)    # sturdy cables (shop)
+				w *= SessionScript.mic_weight_factor(Net.session)
 			elif type == HEAT:
-				w *= SessionScript.heat_weight_factor(Net.session)   # cooling fan (shop)
-			if type == _last_type:
-				w *= 0.3   # don't repeat the same event twice in a row
-			options.append([type, ri, w])
-			total += w
-	if options.is_empty():
+				w *= SessionScript.heat_weight_factor(Net.session)
+			out.append([type, x, w])
+	return out
+
+func _try_fire() -> void:
+	if active_count() >= MAX_ACTIVE:
 		return
+	var options := _options()
+	var total := 0.0
+	for o in options:
+		total += o[2]
 	var roll := randf() * total
 	for o in options:
 		roll -= o[2]
 		if roll <= 0.0:
-			_last_type = o[0]
-			_serial += 1
-			_announce(o[0], o[1], _serial)
+			trigger(o[0], o[1])
 			return
 
-func _announce(type: int, role_index: int, serial: int) -> void:
-	var value := float(serial * 100 + type * 10 + role_index)
-	Net.send_event("sab", value)   # (send_event does not call yourself, so apply it here too)
+func trigger(type: int, target: int) -> void:
+	if _ended or active_count() >= MAX_ACTIVE or active(type, target) != null:
+		return
+	_serial += 1
+	var serial := _serial * 100 + multiplayer.get_unique_id() % 97   # (debug keys on two machines never clash)
+	var value := float(serial * 1000 + type * 100 + target)
+	Net.send_event("sab", value)
 	_on_event("sab", value)
 
-func _active_count() -> int:
-	var n := 0
-	for e in events:
-		if e["end"] < 0.0:
-			n += 1
-	return n
-
-func _active_for_role(role_index: int) -> Variant:
-	for e in events:
-		if e["end"] < 0.0 and e["role"] == role_index:
-			return e
-	return null
-
-func _find(serial: int) -> Variant:
-	for e in events:
-		if e["serial"] == serial:
-			return e
-	return null
-
-# ---------- messages ----------
-func _on_event(kind: String, value: float) -> void:
-	var v := int(value)
-	match kind:
-		"sab":
-			var serial := int(v / 100.0)
-			var type := int(v / 10.0) % 10
-			var ri := v % 10
-			if _find(serial) != null or _ended or ri >= ROLES.size():
-				return
-			events.append({"serial": serial, "type": type, "role": ri, "start": _t, "end": -1.0, "failed": false})
-			if ROLES[ri] == my_role:
-				if room != null:
-					room.sab_start(type)
-				elif building.player_node != null:
-					building.player_node.sab_start(type)
-		"sabend":
-			var e = _find(int(v / 10.0))
-			if e != null and e["end"] < 0.0:
-				e["end"] = _t
-				e["failed"] = v % 10 == 1
-
-# the Handler fixed it (or mom left / the grounding ended)
-func _on_room_ended(type: int, failed: bool) -> void:
-	var ri := ROLES.find(my_role)
-	var e = _active_for_role(ri)
-	if e == null or e["type"] != type:
+# somebody fixed it (or it ran out)
+func fix(type: int, target := -1, failed := false) -> void:
+	var e = active(type, target)
+	if e == null:
 		return
 	var value := float(e["serial"] * 10 + (1 if failed else 0))
 	Net.send_event("sabend", value)
 	_on_event("sabend", value)
 
-# the heist is over: close the books and clean up the room
+# the Handlers' Fix-it Kit (host)
+func fix_all() -> void:
+	for e in events.duplicate():
+		if e["end"] < 0.0 and not RUNNER_TYPES.has(e["type"]):
+			fix(e["type"], e["target"])
+
+func _on_event(kind: String, value: float) -> void:
+	var v := int(value)
+	match kind:
+		"sab":
+			var serial := int(v / 1000.0)
+			var type := int(v / 100.0) % 10
+			var target := v % 100
+			if _ended or events.any(func(e): return e["serial"] == serial):
+				return
+			events.append({"serial": serial, "type": type, "target": target, "start": _t, "end": -1.0, "failed": false})
+			if room != null and not RUNNER_TYPES.has(type):
+				started.emit(type, target, serial)
+			elif my_role == "Runner" and RUNNER_TYPES.has(type) and building.player_node != null:
+				building.player_node.sab_start(type)
+		"sabend":
+			for e in events:
+				if e["serial"] == int(v / 10.0) and e["end"] < 0.0:
+					e["end"] = _t
+					e["failed"] = v % 10 == 1
+					ended.emit(e["type"], e["target"])
+
+func _on_player_ended(type: int, failed: bool) -> void:
+	fix(type, 0, failed)
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not DEBUG_KEYS or _ended or not (event is InputEventKey and event.pressed and not event.echo and DEBUG_MAP.has(event.physical_keycode)):
+		return
+	var type: int = DEBUG_MAP[event.physical_keycode]
+	if RUNNER_TYPES.has(type) != (my_role == "Runner"):
+		return
+	var target := 0
+	if type == MIC or type == LINDA:
+		target = maxi(handlers().find(multiplayer.get_unique_id()), 0)
+	elif type == FREEZE or type == HEAT:
+		target = room.desk
+	trigger(type, target)
+
 func _finish() -> void:
 	_ended = true
 	for e in events:
 		if e["end"] < 0.0:
 			e["end"] = _t
 			e["failed"] = true
-			e["open"] = true   # never fixed
+			e["open"] = true
 	if room != null:
-		room.sab_clear_all()
+		room.clear_events()
 	elif building.player_node != null:
 		building.player_node.sab_clear_all()
 
-# ---------- the end-of-heist replay ----------
 func replay_text() -> String:
 	if not _ended:
 		_finish()
 	if events.is_empty():
 		return ""
+	var names := {MIC: "a mic was unplugged", FREEZE: "a feed froze", POWER: "the power went out", LINDA: "Aunt Linda called", HEAT: "a PC overheated",
+		FLICKER: "Runner: the flashlight flickered", NAUSEA: "Runner: felt sick", SNEEZE: "Runner: sneeze"}
 	var lines: Array = []
 	for e in events:
-		var secs := int(round(e["end"] - e["start"]))
-		var who: String = ROLES[e["role"]]
-		var open: bool = e.get("open", false)
-		var line := ""
-		match e["type"]:
-			MIC:
-				line = "%s: mic muted for %d s" % [who, secs]
-			FREEZE:
-				line = "%s: Runner feed frozen for %d s" % [who, secs]
-			POWER:
-				line = "%s: power out for %d s" % [who, secs]
-			MOM:
-				line = "%s: mom walked in - %s" % [who, "grounded for %d s" % secs if e["failed"] else "survived"]
-			LINDA:
-				line = "%s: Aunt Linda called (%d s)" % [who, secs]
-			HEAT:
-				line = "%s: PC overheated for %d s" % [who, secs]
-			FLICKER:
-				line = "Runner: the flashlight flickered"
-			INVERT:
-				line = "Runner: controls inverted for %d s" % secs
-			SNEEZE:
-				line = "Runner: sneeze - %s" % ("a guard heard it" if e["failed"] else "held it in")
-		if open and e["type"] != MOM and not RUNNER_TYPES.has(e["type"]):
-			line += " (never fixed)"
+		var line := "%s (%d s)" % [names.get(e["type"], "?"), int(round(e["end"] - e["start"]))]
+		if e.get("open", false) and not RUNNER_TYPES.has(e["type"]):
+			line += " - never fixed"
 		lines.append(line)
-	var shown := lines.slice(0, REPLAY_LINES)
-	var text := "\n\nWHAT WENT WRONG\n" + "\n".join(shown)
+	var text := "\n\nWHAT WENT WRONG\n" + "\n".join(lines.slice(0, REPLAY_LINES))
 	if lines.size() > REPLAY_LINES:
 		text += "\n+ %d more..." % (lines.size() - REPLAY_LINES)
 	return text
